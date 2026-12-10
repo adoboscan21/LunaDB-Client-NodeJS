@@ -1,321 +1,413 @@
 /* ==========================================================
-   Path and File: ./test.js
-   Description: Complete Test Suite for LunaDB Client (with Timing)
+   Path and File: ./test/test.js
+   Description: Complete Integration Test Suite for LunaDB Node.js Client
    ========================================================== */
 
-import { LunaDBClient } from "../lunadb-client.js";
-import assert from "node:assert";
+import {
+  LunaDBClient,
+  LunaDBError,
+  Long,
+  STATUS_NOT_FOUND,
+} from "../lunadb-client.js";
+import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 
-// ---------------------------------------------------------
-// HELPERS FOR VALIDATION AND VISUALIZATION
-// ---------------------------------------------------------
 async function runTest(testName, testFn) {
-  process.stdout.write(`⏳ Testing: ${testName.padEnd(55, ".")} `);
+  process.stdout.write(`⏳ Testing: ${testName.padEnd(60, ".")} `);
   try {
     const start = performance.now();
     await testFn();
     const end = performance.now();
-    const duration = (end - start).toFixed(2);
-    console.log(`✅ OK (${duration}ms)`);
+    console.log(`✅ OK (${(end - start).toFixed(2)}ms)`);
   } catch (err) {
     console.log("❌ FAILED");
     console.error(`\nError details in [${testName}]:`);
     console.error(err);
-    process.exit(1); // Stop everything if a core test fails
+    process.exit(1);
   }
 }
 
-// ==========================================
-// TEST EXECUTION
-// ==========================================
 async function main() {
   console.log("\n=======================================================");
-  console.log(" 🧪 STARTING COMPLETE TEST SUITE: LunaDB Client 🧪 ");
+  console.log(" 🧪 STARTING INTEGRATION TEST SUITE: LunaDB Node.js 🧪 ");
   console.log("=======================================================\n");
 
-  const client = new LunaDBClient("localhost", 5876, "admin", "adminpass", null, false);
+  const host = process.env.LUNADB_HOST || "127.0.0.1";
+  const port = Number(process.env.LUNADB_PORT || "5876");
+  const user = process.env.LUNADB_USER || "admin";
+  const pass = process.env.LUNADB_PASS || "adminpass";
+  const certPath = process.env.LUNADB_CERT || null;
+  const rejectUnauthorized =
+    process.env.LUNADB_REJECT_UNAUTHORIZED !== undefined
+      ? process.env.LUNADB_REJECT_UNAUTHORIZED !== "false"
+      : Boolean(certPath);
+
+  const client = new LunaDBClient({
+    host,
+    port,
+    username: user,
+    password: pass,
+    serverCertPath: certPath,
+    rejectUnauthorized,
+    poolSize: 10,
+  });
+
+  const bigIntClient = new LunaDBClient({
+    host,
+    port,
+    username: user,
+    password: pass,
+    serverCertPath: certPath,
+    rejectUnauthorized,
+    poolSize: 4,
+    bsonDeserializeOptions: { useBigInt64: true },
+  });
+
   const runId = Date.now();
   const testCol = `test_collection_${runId}`;
   const joinCol = `test_join_${runId}`;
 
-  // ---------------------------------------------------------
-  // PHASE 1: Connection and Authentication
-  // ---------------------------------------------------------
-  await runTest("1. TLS Connection and Authentication", async () => {
-    await client.connect();
-    assert.strictEqual(client.isAuthenticatedSession, true, "Client should be authenticated");
-    assert.strictEqual(client.authenticatedUser, "admin", "User should be 'admin'");
-  });
-
-  // ---------------------------------------------------------
-  // PHASE 2: Collection Management
-  // ---------------------------------------------------------
-  await runTest("2. Create Collections", async () => {
-    await client.collectionCreate(testCol);
-    await client.collectionCreate(joinCol);
-  });
-
-  await runTest("3. List Collections", async () => {
-    const list = await client.collectionList();
-    assert.ok(Array.isArray(list), "The collection list must be an array");
-    assert.ok(list.includes(testCol), `The list must include ${testCol}`);
-  });
-
-  // ---------------------------------------------------------
-  // PHASE 3: Index Management
-  // ---------------------------------------------------------
-  await runTest("4. Create Indexes", async () => {
-    await client.collectionIndexCreate(testCol, "username");
-    await client.collectionIndexCreate(testCol, "age");
-  });
-
-  await runTest("5. List Indexes", async () => {
-    const indexes = await client.collectionIndexList(testCol);
-    assert.ok(indexes.includes("username"), "The 'username' index must exist");
-    assert.ok(indexes.includes("age"), "The 'age' index must exist");
-    assert.ok(indexes.includes("_id"), "The default '_id' index must exist");
-  });
-
-  await runTest("6. Delete Indexes", async () => {
-    await client.collectionIndexDelete(testCol, "username");
-    const indexes = await client.collectionIndexList(testCol);
-    assert.ok(!indexes.includes("username"), "The 'username' index should have been deleted");
-  });
-
-  // ---------------------------------------------------------
-  // PHASE 4: Item CRUD (Single)
-  // ---------------------------------------------------------
-  let autoGeneratedId = "";
-
-  await runTest("7. Insert an Item (Set) with and without Key", async () => {
-    // With explicit Key
-    await client.collectionItemSet(testCol, { name: "Juan", age: 30 }, "user_1");
-
-    // Without Key (Auto-generated by the server)
-    const res = await client.collectionItemSet(testCol, { name: "Pedro", age: 25 });
-    assert.ok(res._id, "The server should have returned an auto-generated _id");
-    autoGeneratedId = res._id;
-  });
-
-  await runTest("8. Read an Item (Get)", async () => {
-    const res = await client.collectionItemGet(testCol, "user_1");
-    assert.strictEqual(res.found, true);
-    assert.strictEqual(res.value.name, "Juan");
-    assert.strictEqual(res.value.age, 30);
-  });
-
-  await runTest("9. Update an Item (Update)", async () => {
-    await client.collectionItemUpdate(testCol, "user_1", { age: 31, city: "Madrid" });
-    const res = await client.collectionItemGet(testCol, "user_1");
-    assert.strictEqual(res.value.age, 31, "The age should have changed");
-    assert.strictEqual(res.value.city, "Madrid", "The new field should have been added");
-    assert.strictEqual(res.value.name, "Juan", "The original name should not have been deleted");
-  });
-
-  await runTest("10. Delete an Item (Delete)", async () => {
-    await client.collectionItemDelete(testCol, autoGeneratedId);
-    const res = await client.collectionItemGet(testCol, autoGeneratedId);
-    assert.strictEqual(res.found, false, "The auto-generated item should have been deleted");
-  });
-
-  // ---------------------------------------------------------
-  // PHASE 5: Item CRUD (Batch / Mass)
-  // ---------------------------------------------------------
-  await runTest("11. Insert Multiple Items (Set Many)", async () => {
-    const items = [
-      { _id: "user_10", name: "Ana", age: 28, role: "admin" },
-      { _id: "user_11", name: "Luis", age: 35, role: "user" },
-      { _id: "user_12", name: "Maria", age: 22, role: "user" }
-    ];
-    await client.collectionItemSetMany(testCol, items);
-  });
-
-  await runTest("12. Update Multiple Items (Update Many)", async () => {
-    const patches = [
-      { _id: "user_10", patch: { role: "superadmin" } },
-      { _id: "user_12", patch: { age: 23 } }
-    ];
-    await client.collectionItemUpdateMany(testCol, patches);
-
-    const ana = await client.collectionItemGet(testCol, "user_10");
-    const maria = await client.collectionItemGet(testCol, "user_12");
-    assert.strictEqual(ana.value.role, "superadmin");
-    assert.strictEqual(maria.value.age, 23);
-  });
-
-  await runTest("13. Delete Multiple Items (Delete Many)", async () => {
-    await client.collectionItemDeleteMany(testCol, ["user_10", "user_11"]);
-    const res10 = await client.collectionItemGet(testCol, "user_10");
-    const res11 = await client.collectionItemGet(testCol, "user_11");
-    assert.strictEqual(res10.found, false);
-    assert.strictEqual(res11.found, false);
-  });
-
-  // ---------------------------------------------------------
-  // PHASE 6: Server-Side Mass Mutations (Where)
-  // ---------------------------------------------------------
-  await runTest("14. Mass Mutations (Update Where & Delete Where)", async () => {
-    // Preparar datos
-    await client.collectionItemSetMany(testCol, [
-      { _id: "m_1", status: "pending", amount: 100 },
-      { _id: "m_2", status: "pending", amount: 200 },
-      { _id: "m_3", status: "shipped", amount: 300 }
-    ]);
-
-    // Update Where: Actualizar a 'processed' todos los que estén 'pending'
-    await client.collectionUpdateWhere(
-      testCol,
-      { filter: { field: "status", op: "=", value: "pending" } },
-      { status: "processed" }
-    );
-
-    const m1 = await client.collectionItemGet(testCol, "m_1");
-    const m3 = await client.collectionItemGet(testCol, "m_3");
-    assert.strictEqual(m1.value.status, "processed", "El item m_1 debió actualizarse a processed");
-    assert.strictEqual(m3.value.status, "shipped", "El item m_3 no debió verse afectado");
-
-    // Delete Where: Eliminar todos los 'processed'
-    await client.collectionDeleteWhere(testCol, { filter: { field: "status", op: "=", value: "processed" } });
-
-    const m1_after = await client.collectionItemGet(testCol, "m_1");
-    const m3_after = await client.collectionItemGet(testCol, "m_3");
-    assert.strictEqual(m1_after.found, false, "El item m_1 debió ser eliminado");
-    assert.strictEqual(m3_after.found, true, "El item m_3 debió sobrevivir al borrado masivo");
-  });
-
-  // ---------------------------------------------------------
-  // PHASE 7: Query Engine
-  // ---------------------------------------------------------
-  await runTest("15. Queries (Filters, Limit, OrderBy)", async () => {
-    // Populate data for the test
-    await client.collectionItemSetMany(testCol, [
-      { _id: "q1", v: 10, cat: "A" }, { _id: "q2", v: 50, cat: "A" },
-      { _id: "q3", v: 30, cat: "B" }, { _id: "q4", v: 40, cat: "A" }
-    ]);
-
-    const results = await client.collectionQuery(testCol, {
-      filter: { field: "cat", op: "=", value: "A" },
-      order_by: [{ field: "v", direction: "desc" }],
-      limit: 2
+  try {
+    // PHASE 1: Connection and Authentication
+    await runTest("1. TLS Connection and Authentication", async () => {
+      await client.connect();
+      await bigIntClient.connect();
+      assert.strictEqual(client.isAuthenticatedSession, true);
+      assert.strictEqual(client.authenticatedUser, user);
     });
 
-    assert.strictEqual(results.length, 2);
-    assert.strictEqual(results[0].v, 50);
-    assert.strictEqual(results[1].v, 40);
-  });
-
-  await runTest("16. Queries (Aggregations and Group By)", async () => {
-    const results = await client.collectionQuery(testCol, {
-      group_by: ["cat"],
-      aggregations: {
-        total_v: { func: "sum", field: "v" },
-        count_docs: { func: "count", field: "*" }
-      }
+    // PHASE 2: Collection Management
+    await runTest("2. Create Collections", async () => {
+      await client.collectionCreate(testCol);
+      await client.collectionCreate(joinCol);
     });
 
-    const catA = results.find(r => r.cat === "A");
-    assert.ok(catA, "Group A must exist");
-    assert.strictEqual(catA.total_v, 100); // 10 + 50 + 40
-    assert.strictEqual(catA.count_docs, 3);
-  });
-
-  await runTest("17. Queries (Lookups / Joins)", async () => {
-    await client.collectionItemSet(joinCol, { desc: "Category A Details" }, "A");
-    const results = await client.collectionQuery(testCol, {
-      filter: { field: "_id", op: "=", value: "q1" },
-      lookups: [{ from: joinCol, localField: "cat", foreignField: "_id", as: "join_data" }]
+    await runTest("3. List Collections", async () => {
+      const list = await client.collectionList();
+      assert.ok(Array.isArray(list));
+      assert.ok(list.includes(testCol));
+      assert.ok(list.includes(joinCol));
     });
 
-    assert.strictEqual(results[0].join_data.desc, "Category A Details", "The cross join should work");
-  });
+    // PHASE 3: Index Management
+    await runTest("4. Create Indexes", async () => {
+      await client.collectionIndexCreate(testCol, "username");
+      await client.collectionIndexCreate(testCol, "age");
+      await client.collectionIndexCreate(testCol, "snowflake");
+    });
 
-  // ---------------------------------------------------------
-  // PHASE 8: ACID Transactions (Stateful)
-  // ---------------------------------------------------------
-  await runTest("18. Transactions: Commit", async () => {
-    // 1. Prepare the ground: create an item outside the transaction
-    await client.collectionItemSet(testCol, { state: "initial" }, "tx_1");
+    await runTest("5. List Indexes", async () => {
+      const indexes = await client.collectionIndexList(testCol);
+      assert.ok(indexes.includes("username"));
+      assert.ok(indexes.includes("age"));
+      assert.ok(indexes.includes("snowflake"));
+      assert.ok(indexes.includes("_id"));
+    });
 
-    // 2. Start the transaction
-    const tx = await client.begin();
+    await runTest("6. Delete Index", async () => {
+      await client.collectionIndexDelete(testCol, "username");
+      const indexes = await client.collectionIndexList(testCol);
+      assert.ok(!indexes.includes("username"));
+    });
 
-    // 3. Modify the existing item and create a new one
-    await tx.collectionItemUpdate(testCol, "tx_1", { state: "tx_done" });
-    await tx.collectionItemSet(testCol, { state: "new" }, "tx_new");
+    // PHASE 4: Single Item CRUD + NOT_FOUND Error Semantics
+    let autoGeneratedId = "";
 
-    // 4. Verify isolation: the changes should NOT be applied YET
-    const resBefore = await client.collectionItemGet(testCol, "tx_1");
-    assert.strictEqual(resBefore.value.state, "initial", "State should not have changed before commit");
+    await runTest("7. Insert Item (Set) with/without Key & int64 > 2^53", async () => {
+      const bigSnowflake = 9007199254740993n; // 2^53 + 1
+      await client.collectionItemSet(
+        testCol,
+        { name: "Juan", age: 30, snowflake: bigSnowflake, omitted: undefined },
+        "user_1",
+      );
 
-    // 5. Commit the transaction
-    await tx.commit();
+      const res = await client.collectionItemSet(testCol, {
+        name: "Pedro",
+        age: 25,
+      });
+      assert.ok(res._id);
+      autoGeneratedId = res._id;
 
-    // 6. Verify that NOW they are applied to the disk
-    const resAfterUpdate = await client.collectionItemGet(testCol, "tx_1");
-    assert.strictEqual(resAfterUpdate.value.state, "tx_done", "State should have changed after commit");
+      // Default client returns Long for int64 > 2^53 and omits undefined keys
+      const readDefault = await client.collectionItemGet(testCol, "user_1");
+      assert.strictEqual(readDefault.found, true);
+      assert.ok(readDefault.value.snowflake instanceof Long);
+      assert.strictEqual(readDefault.value.snowflake.toString(), "9007199254740993");
+      assert.strictEqual("omitted" in readDefault.value, false);
 
-    const resAfterNew = await client.collectionItemGet(testCol, "tx_new");
-    assert.strictEqual(resAfterNew.found, true, "The new item should have been saved after commit");
-  });
+      // Opt-in BigInt client returns native bigint
+      const readBigInt = await bigIntClient.collectionItemGet(testCol, "user_1");
+      assert.strictEqual(readBigInt.value.snowflake, bigSnowflake);
+    });
 
-  await runTest("19. Transactions: Rollback", async () => {
-    const tx = await client.begin();
+    await runTest("8. Read Item (Get) & NOT_FOUND Throws on Mutations/Queries", async () => {
+      const res = await client.collectionItemGet(testCol, "user_1");
+      assert.strictEqual(res.found, true);
+      assert.strictEqual(res.value.name, "Juan");
+      assert.strictEqual(res.value.age, 30);
 
-    // Attempt to delete the existing record and create a new one
-    await tx.collectionItemDelete(testCol, "tx_1");
-    await tx.collectionItemSet(testCol, { state: "should_not_exist" }, "tx_2");
+      const missing = await client.collectionItemGet(testCol, "does_not_exist");
+      assert.strictEqual(missing.found, false);
+      assert.strictEqual(missing.value, null);
 
-    // Cancel the transaction
-    await tx.rollback();
+      await assert.rejects(
+        () => client.collectionItemUpdate(testCol, "does_not_exist", { age: 1 }),
+        (err) => err instanceof LunaDBError && err.statusCode === STATUS_NOT_FOUND,
+      );
+      await assert.rejects(
+        () => client.collectionQuery("nonexistent_col_xyz", {}),
+        (err) => err instanceof LunaDBError && err.statusCode === STATUS_NOT_FOUND,
+      );
+    });
 
-    // Verify that the changes were NOT applied to the disk
-    const res2 = await client.collectionItemGet(testCol, "tx_2");
-    assert.strictEqual(res2.found, false, "The Set inside the cancelled tx should not have been saved");
+    await runTest("9. Update Item (Partial Patch)", async () => {
+      const upd = await client.collectionItemUpdate(testCol, "user_1", {
+        age: 31,
+        city: "Madrid",
+      });
+      assert.strictEqual(upd.data.age, 31);
+      const res = await client.collectionItemGet(testCol, "user_1");
+      assert.strictEqual(res.value.age, 31);
+      assert.strictEqual(res.value.city, "Madrid");
+      assert.strictEqual(res.value.name, "Juan");
+    });
 
-    const res1 = await client.collectionItemGet(testCol, "tx_1");
-    assert.strictEqual(res1.found, true, "The Delete inside the cancelled tx should not have been applied");
-  });
+    await runTest("10. Delete Item", async () => {
+      await client.collectionItemDelete(testCol, autoGeneratedId);
+      const res = await client.collectionItemGet(testCol, autoGeneratedId);
+      assert.strictEqual(res.found, false);
+    });
 
-  await runTest("20. Transactions: Update/Delete Where", async () => {
-    await client.collectionItemSetMany(testCol, [
-      { _id: "tx_m_1", type: "temp", v: 1 },
-      { _id: "tx_m_2", type: "temp", v: 2 }
-    ]);
+    // PHASE 5: Batch Operations
+    await runTest("11. Insert Multiple Items (Set Many)", async () => {
+      await client.collectionItemSetMany(testCol, [
+        { _id: "user_10", name: "Ana", age: 28, role: "admin" },
+        { _id: "user_11", name: "Luis", age: 35, role: "user" },
+        { _id: "user_12", name: "Maria", age: 22, role: "user" },
+      ]);
+    });
 
-    const tx = await client.begin();
+    await runTest("12. Update Multiple Items (Update Many + failedKeys)", async () => {
+      const upd = await client.collectionItemUpdateMany(testCol, [
+        { _id: "user_10", patch: { role: "superadmin" } },
+        { _id: "user_12", patch: { age: 23 } },
+        { _id: "user_missing", patch: { age: 99 } },
+      ]);
+      assert.deepEqual(upd.failedKeys, ["user_missing"]);
 
-    // Update Where dentro de TX
-    await tx.collectionUpdateWhere(testCol, { filter: { field: "type", op: "=", value: "temp" } }, { updated: true });
+      const ana = await client.collectionItemGet(testCol, "user_10");
+      const maria = await client.collectionItemGet(testCol, "user_12");
+      assert.strictEqual(ana.value.role, "superadmin");
+      assert.strictEqual(maria.value.age, 23);
+    });
 
-    // Delete Where dentro de TX
-    await tx.collectionDeleteWhere(testCol, { filter: { field: "_id", op: "=", value: "tx_m_1" } });
+    await runTest("13. Delete Multiple Items (Delete Many)", async () => {
+      await client.collectionItemDeleteMany(testCol, ["user_10", "user_11"]);
+      const res10 = await client.collectionItemGet(testCol, "user_10");
+      const res11 = await client.collectionItemGet(testCol, "user_11");
+      assert.strictEqual(res10.found, false);
+      assert.strictEqual(res11.found, false);
+    });
 
-    await tx.commit();
+    // PHASE 6: Server-Side Mass Mutations (Where)
+    await runTest("14. Mass Mutations (Update Where & Delete Where)", async () => {
+      await client.collectionItemSetMany(testCol, [
+        { _id: "m_1", status: "pending", amount: 100 },
+        { _id: "m_2", status: "pending", amount: 200 },
+        { _id: "m_3", status: "shipped", amount: 300 },
+      ]);
 
-    const r1 = await client.collectionItemGet(testCol, "tx_m_1");
-    const r2 = await client.collectionItemGet(testCol, "tx_m_2");
-    assert.strictEqual(r1.found, false, "El registro debió ser eliminado masivamente en la TX");
-    assert.strictEqual(r2.value.updated, true, "El registro debió ser actualizado masivamente en la TX");
-  });
+      await client.collectionUpdateWhere(
+        testCol,
+        { filter: { field: "status", op: "=", value: "pending" } },
+        { status: "processed" },
+      );
 
-  // ---------------------------------------------------------
-  // PHASE 9: Cleanup and Close
-  // ---------------------------------------------------------
-  await runTest("21. Delete Collections (Drop)", async () => {
-    await client.collectionDelete(testCol);
-    await client.collectionDelete(joinCol);
+      const m1 = await client.collectionItemGet(testCol, "m_1");
+      const m3 = await client.collectionItemGet(testCol, "m_3");
+      assert.strictEqual(m1.value.status, "processed");
+      assert.strictEqual(m3.value.status, "shipped");
 
-    const list = await client.collectionList();
-    assert.ok(!list.includes(testCol), "The test collection should have been deleted");
-  });
+      await client.collectionDeleteWhere(testCol, {
+        filter: { field: "status", op: "=", value: "processed" },
+      });
 
-  console.log("\n=======================================================");
-  console.log(" 🎉 ALL TESTS PASSED SUCCESSFULLY! 🎉 ");
-  console.log(" The LunaDB Node.js client is 100% functional.");
-  console.log("=======================================================\n");
+      assert.strictEqual((await client.collectionItemGet(testCol, "m_1")).found, false);
+      assert.strictEqual((await client.collectionItemGet(testCol, "m_3")).found, true);
+    });
 
-  client.close();
+    // PHASE 7: Query Engine (Filters, Aggregations, 1-to-N Lookups, COUNT, EXPLAIN)
+    await runTest("15. Queries (Filters, Limit, OrderBy, COUNT, EXPLAIN)", async () => {
+      await client.collectionItemSetMany(testCol, [
+        { _id: "q1", v: 10, cat: "A" },
+        { _id: "q2", v: 50, cat: "A" },
+        { _id: "q3", v: 30, cat: "B" },
+        { _id: "q4", v: 40, cat: "A" },
+      ]);
+
+      const results = await client.collectionQuery(testCol, {
+        filter: { field: "cat", op: "=", value: "A" },
+        order_by: [{ field: "v", direction: "desc" }],
+        limit: 2,
+      });
+      assert.strictEqual(results.length, 2);
+      assert.strictEqual(results[0].v, 50);
+      assert.strictEqual(results[1].v, 40);
+
+      const countRes = await client.collectionQuery(testCol, {
+        filter: { field: "cat", op: "=", value: "A" },
+        count: true,
+      });
+      assert.strictEqual(countRes.count, 3);
+
+      const plan = await client.collectionQuery(testCol, {
+        explain: true,
+        group_by: ["cat"],
+        aggregations: { total_v: { func: "sum", field: "v" } },
+      });
+      assert.ok(Array.isArray(plan) && plan.length === 1 && plan[0].scan_type);
+    });
+
+    await runTest("16. Queries (Aggregations and Group By)", async () => {
+      const results = await client.collectionQuery(testCol, {
+        group_by: ["cat"],
+        aggregations: {
+          total_v: { func: "sum", field: "v" },
+          count_docs: { func: "count", field: "*" },
+        },
+      });
+      const catA = results.find((r) => r.cat === "A");
+      assert.ok(catA);
+      assert.strictEqual(catA.total_v, 100);
+      assert.strictEqual(catA.count_docs, 3);
+    });
+
+    await runTest("17. Queries (1-to-N Lookups / Joins)", async () => {
+      await client.collectionItemSet(joinCol, { desc: "Category A Details" }, "A");
+      const results = await client.collectionQuery(testCol, {
+        filter: { field: "_id", op: "=", value: "q1" },
+        lookups: [
+          {
+            from: joinCol,
+            localField: "cat",
+            foreignField: "_id",
+            as: "join_data",
+          },
+        ],
+      });
+      assert.ok(Array.isArray(results[0].join_data), "1-to-N lookup must return an array");
+      assert.strictEqual(results[0].join_data.length, 1);
+      assert.strictEqual(results[0].join_data[0].desc, "Category A Details");
+    });
+
+    // PHASE 8: ACID Transactions (Commit, RYW, Logical Error Symmetry + Rollback, Where)
+    await runTest("18. Transactions: Commit + Read-Your-Own-Writes", async () => {
+      await client.collectionItemSet(testCol, { state: "initial" }, "tx_1");
+
+      const tx = await client.begin();
+      assert.ok(tx.id.length > 0);
+
+      await tx.collectionItemUpdate(testCol, "tx_1", { state: "tx_done" });
+      await tx.collectionItemSet(testCol, { state: "new" }, "tx_new");
+
+      // Read-Your-Own-Writes inside Tx sees uncommitted mutations!
+      const ryw = await tx.collectionItemGet(testCol, "tx_new");
+      assert.strictEqual(ryw.found, true);
+      assert.strictEqual(ryw.value.state, "new");
+
+      // Isolation outside Tx: unchanged before commit
+      const resBefore = await client.collectionItemGet(testCol, "tx_1");
+      assert.strictEqual(resBefore.value.state, "initial");
+
+      await tx.commit();
+
+      assert.strictEqual((await client.collectionItemGet(testCol, "tx_1")).value.state, "tx_done");
+      assert.strictEqual((await client.collectionItemGet(testCol, "tx_new")).found, true);
+    });
+
+    await runTest("19. Transactions: Logical Error Keeps Tx Open + Explicit Rollback", async () => {
+      const tx = await client.begin();
+      await tx.collectionItemSet(testCol, { state: "should_not_exist" }, "tx_2");
+
+      // Logical NOT_FOUND error inside Tx must NOT contaminate pool; rollback must abort cleanly
+      await assert.rejects(
+        () => tx.collectionItemUpdate(testCol, "nonexistent_in_tx", { x: 1 }),
+        (err) => err instanceof LunaDBError && err.statusCode === STATUS_NOT_FOUND,
+      );
+
+      await tx.rollback();
+      assert.strictEqual((await client.collectionItemGet(testCol, "tx_2")).found, false);
+    });
+
+    await runTest("20. Transactions: Update/Delete Where", async () => {
+      await client.collectionItemSetMany(testCol, [
+        { _id: "tx_m_1", type: "temp", v: 1 },
+        { _id: "tx_m_2", type: "temp", v: 2 },
+      ]);
+
+      const tx = await client.begin();
+      await tx.collectionUpdateWhere(
+        testCol,
+        { filter: { field: "type", op: "=", value: "temp" } },
+        { updated: true },
+      );
+      await tx.collectionDeleteWhere(testCol, {
+        filter: { field: "_id", op: "=", value: "tx_m_1" },
+      });
+      await tx.commit();
+
+      assert.strictEqual((await client.collectionItemGet(testCol, "tx_m_1")).found, false);
+      assert.strictEqual((await client.collectionItemGet(testCol, "tx_m_2")).value.updated, true);
+    });
+
+    // PHASE 9: Root-only Admin & RBAC Commands (when LUNADB_ROOT_PASS is provided)
+    if (process.env.LUNADB_ROOT_PASS) {
+      await runTest("21. Admin & User Management Commands (Root)", async () => {
+        const rootClient = new LunaDBClient({
+          host,
+          port,
+          username: "root",
+          password: process.env.LUNADB_ROOT_PASS,
+          serverCertPath: certPath,
+          rejectUnauthorized,
+          poolSize: 2,
+        });
+        try {
+          await rootClient.connect();
+          const allItems = await rootClient.collectionItemList(testCol);
+          assert.ok(Array.isArray(allItems) && allItems.length > 0);
+
+          const tmpUser = `node_tmp_${runId}`;
+          await rootClient.userCreate(tmpUser, "TmpPass123!", { [testCol]: "read" });
+          await rootClient.userUpdate(tmpUser, { [testCol]: "write" });
+          await rootClient.changeUserPassword(tmpUser, "TmpPass456!");
+          await rootClient.userDelete(tmpUser);
+
+          const bk = await rootClient.backup();
+          const match = bk.message.match(/'([^']+\.db)'/);
+          assert.ok(match, `Expected backup filename in message: ${bk.message}`);
+          await rootClient.restore(match[1]);
+        } finally {
+          rootClient.close();
+        }
+      });
+    }
+
+    // PHASE 10: Cleanup
+    await runTest("22. Delete Collections (Drop)", async () => {
+      await client.collectionDelete(testCol);
+      await client.collectionDelete(joinCol);
+      const list = await client.collectionList();
+      assert.ok(!list.includes(testCol));
+    });
+
+    console.log("\n=======================================================");
+    console.log(" 🎉 ALL INTEGRATION TESTS PASSED SUCCESSFULLY! 🎉 ");
+    console.log("=======================================================\n");
+  } finally {
+    client.close();
+    bigIntClient.close();
+  }
 }
 
 main();

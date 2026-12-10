@@ -1,17 +1,10 @@
-var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
-    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
-    return new (P || (P = Promise))(function (resolve, reject) {
-        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
-        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
-        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
-        step((generator = generator.apply(thisArg, _arguments || [])).next());
-    });
-};
 import tls from "node:tls";
+import net from "node:net";
 import fs from "node:fs";
 import { Buffer } from "node:buffer";
-import { BSON } from "bson";
-// --- Protocol Constants ---
+import { BSON, Binary, Double, Int32, Long, Timestamp, } from "bson";
+export { Binary, Double, Int32, Long, Timestamp };
+// --- Protocol Command Opcodes (1..27) matching LunaDB internal/protocol/protocol.go ---
 const CMD_COLLECTION_CREATE = 1;
 const CMD_COLLECTION_DELETE = 2;
 const CMD_COLLECTION_LIST = 3;
@@ -22,6 +15,7 @@ const CMD_COLLECTION_ITEM_SET = 7;
 const CMD_COLLECTION_ITEM_SET_MANY = 8;
 const CMD_COLLECTION_ITEM_GET = 9;
 const CMD_COLLECTION_ITEM_DELETE = 10;
+const CMD_COLLECTION_ITEM_LIST = 11;
 const CMD_COLLECTION_QUERY = 12;
 const CMD_COLLECTION_ITEM_DELETE_MANY = 13;
 const CMD_COLLECTION_ITEM_UPDATE = 14;
@@ -29,458 +23,1414 @@ const CMD_COLLECTION_ITEM_UPDATE_MANY = 15;
 const CMD_COLLECTION_UPDATE_WHERE = 16;
 const CMD_COLLECTION_DELETE_WHERE = 17;
 const CMD_AUTHENTICATE = 18;
+const CMD_CHANGE_USER_PASSWORD = 19;
+const CMD_USER_CREATE = 20;
+const CMD_USER_UPDATE = 21;
+const CMD_USER_DELETE = 22;
+const CMD_BACKUP = 23;
+const CMD_RESTORE = 24;
 const CMD_BEGIN = 25;
 const CMD_COMMIT = 26;
 const CMD_ROLLBACK = 27;
-const STATUS_OK = 1;
-const STATUS_NOT_FOUND = 2;
-function getStatusString(status) {
-    const statuses = {
-        1: "OK",
-        2: "NOT_FOUND",
-        3: "ERROR",
-        4: "BAD_COMMAND",
-        5: "UNAUTHORIZED",
-        6: "BAD_REQUEST",
-    };
-    return statuses[status] || "UNKNOWN_STATUS";
+// --- Server ResponseStatus Codes (1..6) ---
+export const STATUS_OK = 1;
+export const STATUS_NOT_FOUND = 2;
+export const STATUS_ERROR = 3;
+export const STATUS_BAD_COMMAND = 4;
+export const STATUS_UNAUTHORIZED = 5;
+export const STATUS_BAD_REQUEST = 6;
+// --- Protocol Safety Limits matching LunaDB internal/protocol/protocol.go ---
+export const MAX_AUTH_FIELD_LEN = 1024;
+export const MAX_BCRYPT_PASSWORD_BYTES = 72;
+export const MAX_STRING_LEN = 32 * 1024 * 1024; // 32 MB
+export const MAX_BYTES_LEN = 64 * 1024 * 1024; // 64 MB
+export const MAX_DELETE_KEYS_COUNT = 100000;
+export const MAX_TOTAL_PAYLOAD_LEN = 160 * 1024 * 1024; // 160 MB
+const DEFAULT_POOL_SIZE = 100;
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_ACQUIRE_TIMEOUT_MS = 10_000;
+export function getStatusString(status) {
+    switch (status) {
+        case STATUS_OK:
+            return "OK";
+        case STATUS_NOT_FOUND:
+            return "NOT_FOUND";
+        case STATUS_ERROR:
+            return "ERROR";
+        case STATUS_BAD_COMMAND:
+            return "BAD_COMMAND";
+        case STATUS_UNAUTHORIZED:
+            return "UNAUTHORIZED";
+        case STATUS_BAD_REQUEST:
+            return "BAD_REQUEST";
+        default:
+            return "UNKNOWN_STATUS";
+    }
 }
-// 🚀 HIGH PERFORMANCE ZERO-COPY FRAME BUILDER
-// Soporta Uint8Array (BSON) nativo y lo convierte a Node Buffer sin duplicar memoria
+function serverWillCloseConnection(status, message) {
+    if (status === STATUS_BAD_COMMAND) {
+        return true;
+    }
+    if (status === STATUS_UNAUTHORIZED &&
+        (message.includes("Session invalidated") ||
+            message.includes("Please authenticate first"))) {
+        return true;
+    }
+    return false;
+}
+// --- Typed Errors ---
+/** Logical error returned by the LunaDB server (status != OK). */
+export class LunaDBError extends Error {
+    statusCode;
+    status;
+    serverMessage;
+    constructor(statusCode, message) {
+        const status = getStatusString(statusCode);
+        super(`${status}: ${message}`);
+        this.name = "LunaDBError";
+        this.statusCode = statusCode;
+        this.status = status;
+        this.serverMessage = message;
+    }
+}
+/** Network, socket, TLS, or closed-client/transaction transport error. */
+export class LunaDBConnectionError extends Error {
+    constructor(message, options) {
+        super(message, options);
+        this.name = "LunaDBConnectionError";
+    }
+}
+/** Timeout error during connection handshake, pool acquisition, or request I/O. */
+export class LunaDBTimeoutError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "LunaDBTimeoutError";
+    }
+}
+/** Wire framing or protocol limit violation error. */
+export class LunaDBProtocolError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "LunaDBProtocolError";
+    }
+}
+const EMPTY_BUFFER = Buffer.alloc(0);
+const FRAME_BEGIN = Buffer.from([CMD_BEGIN]);
+const FRAME_COMMIT = Buffer.from([CMD_COMMIT]);
+const FRAME_ROLLBACK = Buffer.from([CMD_ROLLBACK]);
+const FRAME_COLLECTION_LIST = Buffer.from([CMD_COLLECTION_LIST]);
+const FRAME_BACKUP = Buffer.from([CMD_BACKUP]);
+function asBufferView(bytes) {
+    return Buffer.isBuffer(bytes)
+        ? bytes
+        : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+function checkedStrByteLen(value, maxLen, label) {
+    const len = Buffer.byteLength(value, "utf8");
+    if (len > maxLen) {
+        throw new LunaDBProtocolError(`${label} length (${len} bytes) exceeds maximum allowed limit (${maxLen} bytes)`);
+    }
+    return len;
+}
+function buildStr2Frame(cmd, s1, l1, s2, l2) {
+    const len1 = checkedStrByteLen(s1, MAX_STRING_LEN, l1);
+    const len2 = checkedStrByteLen(s2, MAX_STRING_LEN, l2);
+    const totalSize = 1 + 4 + len1 + 4 + len2;
+    if (totalSize > MAX_TOTAL_PAYLOAD_LEN) {
+        throw new LunaDBProtocolError(`frame size (${totalSize} bytes) exceeds maximum allowed limit (${MAX_TOTAL_PAYLOAD_LEN} bytes)`);
+    }
+    const out = Buffer.allocUnsafe(totalSize);
+    out[0] = cmd;
+    out.writeUInt32LE(len1, 1);
+    if (len1 > 0)
+        out.write(s1, 5, len1, "utf8");
+    const pos2 = 5 + len1;
+    out.writeUInt32LE(len2, pos2);
+    if (len2 > 0)
+        out.write(s2, pos2 + 4, len2, "utf8");
+    return out;
+}
+function buildStrBytesFrame(cmd, s1, l1, payload, pLabel) {
+    const len1 = checkedStrByteLen(s1, MAX_STRING_LEN, l1);
+    const buf = asBufferView(payload);
+    if (buf.length > MAX_BYTES_LEN) {
+        throw new LunaDBProtocolError(`${pLabel} length (${buf.length} bytes) exceeds maximum allowed limit (${MAX_BYTES_LEN} bytes)`);
+    }
+    const totalSize = 1 + 4 + len1 + 4 + buf.length;
+    if (totalSize > MAX_TOTAL_PAYLOAD_LEN) {
+        throw new LunaDBProtocolError(`frame size (${totalSize} bytes) exceeds maximum allowed limit (${MAX_TOTAL_PAYLOAD_LEN} bytes)`);
+    }
+    const out = Buffer.allocUnsafe(totalSize);
+    out[0] = cmd;
+    out.writeUInt32LE(len1, 1);
+    if (len1 > 0)
+        out.write(s1, 5, len1, "utf8");
+    const posB = 5 + len1;
+    out.writeUInt32LE(buf.length, posB);
+    if (buf.length > 0)
+        buf.copy(out, posB + 4);
+    return out;
+}
+function buildStr2BytesFrame(cmd, s1, l1, s2, l2, payload, pLabel) {
+    const len1 = checkedStrByteLen(s1, MAX_STRING_LEN, l1);
+    const len2 = checkedStrByteLen(s2, MAX_STRING_LEN, l2);
+    const buf = asBufferView(payload);
+    if (buf.length > MAX_BYTES_LEN) {
+        throw new LunaDBProtocolError(`${pLabel} length (${buf.length} bytes) exceeds maximum allowed limit (${MAX_BYTES_LEN} bytes)`);
+    }
+    const totalSize = 1 + 4 + len1 + 4 + len2 + 4 + buf.length;
+    if (totalSize > MAX_TOTAL_PAYLOAD_LEN) {
+        throw new LunaDBProtocolError(`frame size (${totalSize} bytes) exceeds maximum allowed limit (${MAX_TOTAL_PAYLOAD_LEN} bytes)`);
+    }
+    const out = Buffer.allocUnsafe(totalSize);
+    out[0] = cmd;
+    out.writeUInt32LE(len1, 1);
+    if (len1 > 0)
+        out.write(s1, 5, len1, "utf8");
+    const pos2 = 5 + len1;
+    out.writeUInt32LE(len2, pos2);
+    if (len2 > 0)
+        out.write(s2, pos2 + 4, len2, "utf8");
+    const posB = pos2 + 4 + len2;
+    out.writeUInt32LE(buf.length, posB);
+    if (buf.length > 0)
+        buf.copy(out, posB + 4);
+    return out;
+}
+// --- Zero-Intermediate-Buffer Bounded Frame Builder ---
 function buildFrame(cmd, ...args) {
-    let size = 1; // 1 byte para el comando
-    const parsedArgs = args.map((arg) => {
-        if (typeof arg === "string") {
-            const b = Buffer.from(arg, "utf8");
-            size += 4 + b.length;
-            return { type: "buf", data: b };
+    let totalSize = 1; // 1 byte command opcode
+    const encoded = [];
+    for (const arg of args) {
+        if (arg.kind === "str") {
+            const byteLen = checkedStrByteLen(arg.value, arg.maxLen, arg.label);
+            totalSize += 4 + byteLen;
+            encoded.push({ kind: "str", value: arg.value, byteLen });
         }
-        else if (arg instanceof Uint8Array) {
-            // ZERO-COPY CAST: Usamos el buffer de memoria subyacente directamente
-            const b = Buffer.isBuffer(arg)
-                ? arg
-                : Buffer.from(arg.buffer, arg.byteOffset, arg.byteLength);
-            size += 4 + b.length;
-            return { type: "buf", data: b };
-        }
-        else if (Array.isArray(arg)) {
-            size += 4; // 4 bytes para la cantidad de llaves
-            const bufs = arg.map((s) => Buffer.from(s, "utf8"));
-            for (const b of bufs)
-                size += 4 + b.length;
-            return { type: "arr", data: bufs };
-        }
-        throw new Error("Invalid argument type for frame builder");
-    });
-    const buf = Buffer.allocUnsafe(size);
-    let offset = 0;
-    buf.writeUInt8(cmd, offset++);
-    for (const arg of parsedArgs) {
-        if (arg.type === "buf") {
-            const b = arg.data;
-            buf.writeUInt32LE(b.length, offset);
-            offset += 4;
-            b.copy(buf, offset);
-            offset += b.length;
-        }
-        else if (arg.type === "arr") {
-            const arr = arg.data;
-            buf.writeUInt32LE(arr.length, offset);
-            offset += 4;
-            for (const b of arr) {
-                buf.writeUInt32LE(b.length, offset);
-                offset += 4;
-                b.copy(buf, offset);
-                offset += b.length;
+        else if (arg.kind === "bytes") {
+            const b = asBufferView(arg.value);
+            if (b.length > MAX_BYTES_LEN) {
+                throw new LunaDBProtocolError(`${arg.label} length (${b.length} bytes) exceeds maximum allowed limit (${MAX_BYTES_LEN} bytes)`);
             }
+            totalSize += 4 + b.length;
+            encoded.push({ kind: "buf", buf: b });
         }
-    }
-    return buf;
-}
-// --- Internal Connection Wrapper ---
-class LunaDBConnection {
-    constructor() {
-        this.socket = null;
-        this.isClosed = false;
-        this.responseBuffer = Buffer.allocUnsafe(0);
-        this.responseWaiter = null;
-        this.errorWaiter = null;
-    }
-    connect(host, port, user, pass, cert, rejectAuth = true) {
-        return new Promise((resolve, reject) => {
-            const options = {
-                host,
-                port,
-                rejectUnauthorized: rejectAuth,
-            };
-            if (cert)
-                options.ca = [fs.readFileSync(cert)];
-            this.socket = tls.connect(options, () => __awaiter(this, void 0, void 0, function* () {
-                this.socket.on("data", (chunk) => {
-                    if (this.responseBuffer.length === 0) {
-                        this.responseBuffer = chunk;
-                    }
-                    else {
-                        this.responseBuffer = Buffer.concat([this.responseBuffer, chunk]);
-                    }
-                    this.tryProcessResponse();
-                });
-                this.socket.on("close", () => {
-                    this.isClosed = true;
-                    this.triggerError(new Error("Socket closed"));
-                });
-                this.socket.on("error", (err) => {
-                    this.isClosed = true;
-                    this.triggerError(err);
-                });
-                if (user && pass) {
-                    try {
-                        const frame = buildFrame(CMD_AUTHENTICATE, user, pass);
-                        const res = yield this.sendFrame(frame);
-                        if (res.status !== STATUS_OK)
-                            return reject(new Error(`Auth failed: ${res.message}`));
-                    }
-                    catch (e) {
-                        return reject(e);
-                    }
+        else if (arg.kind === "keys") {
+            if (arg.value.length > MAX_DELETE_KEYS_COUNT) {
+                throw new LunaDBProtocolError(`delete keys count (${arg.value.length}) exceeds maximum allowed limit (${MAX_DELETE_KEYS_COUNT})`);
+            }
+            totalSize += 4;
+            const byteLens = new Array(arg.value.length);
+            for (let i = 0; i < arg.value.length; i++) {
+                const kLen = checkedStrByteLen(arg.value[i], MAX_STRING_LEN, "key");
+                totalSize += 4 + kLen;
+                if (totalSize > MAX_TOTAL_PAYLOAD_LEN) {
+                    throw new LunaDBProtocolError(`frame size (${totalSize} bytes) exceeds maximum allowed limit (${MAX_TOTAL_PAYLOAD_LEN} bytes)`);
                 }
-                resolve();
-            }));
-            this.socket.on("error", reject);
-        });
-    }
-    triggerError(err) {
-        if (this.errorWaiter) {
-            this.errorWaiter(err);
-            this.responseWaiter = null;
-            this.errorWaiter = null;
+                byteLens[i] = kLen;
+            }
+            encoded.push({ kind: "keys", values: arg.value, byteLens });
+        }
+        if (totalSize > MAX_TOTAL_PAYLOAD_LEN) {
+            throw new LunaDBProtocolError(`frame size (${totalSize} bytes) exceeds maximum allowed limit (${MAX_TOTAL_PAYLOAD_LEN} bytes)`);
         }
     }
-    tryProcessResponse() {
-        if (!this.responseWaiter)
+    const out = Buffer.allocUnsafe(totalSize);
+    let offset = 0;
+    out[offset++] = cmd;
+    for (const part of encoded) {
+        if (part.kind === "str") {
+            out.writeUInt32LE(part.byteLen, offset);
+            offset += 4;
+            if (part.byteLen > 0) {
+                out.write(part.value, offset, part.byteLen, "utf8");
+                offset += part.byteLen;
+            }
+        }
+        else if (part.kind === "buf") {
+            out.writeUInt32LE(part.buf.length, offset);
+            offset += 4;
+            if (part.buf.length > 0) {
+                part.buf.copy(out, offset);
+                offset += part.buf.length;
+            }
+        }
+        else {
+            out.writeUInt32LE(part.values.length, offset);
+            offset += 4;
+            for (let i = 0; i < part.values.length; i++) {
+                const kLen = part.byteLens[i];
+                out.writeUInt32LE(kLen, offset);
+                offset += 4;
+                if (kLen > 0) {
+                    out.write(part.values[i], offset, kLen, "utf8");
+                    offset += kLen;
+                }
+            }
+        }
+    }
+    return out;
+}
+const strArg = (value, label = "string") => ({
+    kind: "str",
+    value,
+    maxLen: MAX_STRING_LEN,
+    label,
+});
+const authArg = (value, label) => ({
+    kind: "str",
+    value,
+    maxLen: MAX_AUTH_FIELD_LEN,
+    label,
+});
+const bytesArg = (value, label = "payload") => ({
+    kind: "bytes",
+    value,
+    label,
+});
+const keysArg = (value) => ({
+    kind: "keys",
+    value,
+});
+// --- O(N) Chunked Byte Accumulator ---
+class ChunkedBuffer {
+    chunks = [];
+    headOffset = 0;
+    length = 0;
+    append(chunk) {
+        if (chunk.length === 0)
             return;
-        while (this.responseBuffer.length >= 5) {
-            const msgLen = this.responseBuffer.readUInt32LE(1);
-            const reqForDataLen = 5 + msgLen + 4;
-            if (this.responseBuffer.length < reqForDataLen)
-                return;
-            const dataLen = this.responseBuffer.readUInt32LE(5 + msgLen);
-            const totalLen = reqForDataLen + dataLen;
-            if (this.responseBuffer.length < totalLen)
-                return;
-            const status = this.responseBuffer.readUInt8(0);
-            const message = this.responseBuffer.toString("utf8", 5, 5 + msgLen);
-            const data = Buffer.from(this.responseBuffer.subarray(reqForDataLen, totalLen));
-            if (this.responseBuffer.length === totalLen) {
-                this.responseBuffer = Buffer.allocUnsafe(0);
-            }
-            else {
-                this.responseBuffer = this.responseBuffer.subarray(totalLen);
-            }
-            const waiter = this.responseWaiter;
-            this.responseWaiter = null;
-            this.errorWaiter = null;
-            waiter({ status, message, data });
-            if (!this.responseWaiter)
-                return;
-        }
+        this.chunks.push(chunk);
+        this.length += chunk.length;
     }
-    sendFrame(frame) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (this.isClosed)
-                throw new Error("Connection is dead");
-            return new Promise((resolve, reject) => {
-                this.responseWaiter = resolve;
-                this.errorWaiter = reject;
-                this.socket.write(frame, (err) => {
-                    if (err) {
-                        this.isClosed = true;
-                        this.triggerError(err);
+    clear() {
+        this.chunks = [];
+        this.headOffset = 0;
+        this.length = 0;
+    }
+    peekUInt8(pos) {
+        const absPos = pos + this.headOffset;
+        const head = this.chunks[0];
+        if (head && absPos < head.length) {
+            return head[absPos];
+        }
+        let remaining = absPos;
+        for (let i = 0; i < this.chunks.length; i++) {
+            const c = this.chunks[i];
+            if (remaining < c.length) {
+                return c[remaining];
+            }
+            remaining -= c.length;
+        }
+        throw new RangeError("ChunkedBuffer peekUInt8 out of bounds");
+    }
+    peekUInt32LE(pos) {
+        const absPos = pos + this.headOffset;
+        const head = this.chunks[0];
+        if (head && absPos + 4 <= head.length) {
+            return head.readUInt32LE(absPos);
+        }
+        const b0 = this.peekUInt8(pos);
+        const b1 = this.peekUInt8(pos + 1);
+        const b2 = this.peekUInt8(pos + 2);
+        const b3 = this.peekUInt8(pos + 3);
+        return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
+    }
+    consume(byteCount) {
+        if (byteCount === 0)
+            return EMPTY_BUFFER;
+        if (byteCount > this.length) {
+            throw new RangeError("ChunkedBuffer consume out of bounds");
+        }
+        // Zero-copy fast path: full frame fits inside head chunk.
+        const head = this.chunks[0];
+        const start = this.headOffset;
+        const headAvail = head.length - start;
+        if (byteCount <= headAvail) {
+            this.headOffset = start + byteCount;
+            this.length -= byteCount;
+            if (this.headOffset === head.length) {
+                if (this.chunks.length === 1) {
+                    this.chunks.length = 0;
+                }
+                else {
+                    this.chunks.shift();
+                }
+                this.headOffset = 0;
+                if (start === 0) {
+                    return head;
+                }
+            }
+            return head.subarray(start, start + byteCount);
+        }
+        // Multi-chunk copy in O(byteCount).
+        const out = Buffer.allocUnsafe(byteCount);
+        let written = 0;
+        while (written < byteCount) {
+            const c = this.chunks[0];
+            const avail = c.length - this.headOffset;
+            const take = Math.min(avail, byteCount - written);
+            c.copy(out, written, this.headOffset, this.headOffset + take);
+            written += take;
+            this.headOffset += take;
+            this.length -= take;
+            if (this.headOffset === c.length) {
+                if (this.chunks.length === 1) {
+                    this.chunks.length = 0;
+                }
+                else {
+                    this.chunks.shift();
+                }
+                this.headOffset = 0;
+            }
+        }
+        return out;
+    }
+}
+class LunaDBConnection {
+    socket = null;
+    isClosed = false;
+    authenticatedUser = null;
+    rx = new ChunkedBuffer();
+    activeRequest = null;
+    sendQueue = [];
+    onCloseCallback = null;
+    connectAbort = null;
+    connect(tlsOptions, username, password, connectTimeoutMs, onClosed, opts) {
+        this.onCloseCallback = onClosed;
+        if (this.isClosed) {
+            return Promise.reject(new LunaDBConnectionError("Connection is closed"));
+        }
+        if (opts?.signal?.aborted) {
+            this.isClosed = true;
+            return Promise.reject(createAbortError(opts.signal));
+        }
+        const effectiveTimeoutMs = opts?.timeoutMs !== undefined && opts.timeoutMs > 0
+            ? connectTimeoutMs > 0
+                ? Math.min(connectTimeoutMs, opts.timeoutMs)
+                : opts.timeoutMs
+            : connectTimeoutMs;
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            let timer = null;
+            let onAbort = null;
+            const cleanup = () => {
+                this.connectAbort = null;
+                if (timer) {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+                if (opts?.signal && onAbort) {
+                    opts.signal.removeEventListener("abort", onAbort);
+                    onAbort = null;
+                }
+            };
+            const finishReject = (err) => {
+                if (settled)
+                    return;
+                settled = true;
+                cleanup();
+                this.close(err);
+                reject(err);
+            };
+            const finishResolve = () => {
+                if (settled)
+                    return;
+                settled = true;
+                cleanup();
+                resolve();
+            };
+            this.connectAbort = finishReject;
+            if (effectiveTimeoutMs > 0) {
+                timer = setTimeout(() => {
+                    finishReject(new LunaDBTimeoutError(`Connection timed out after ${effectiveTimeoutMs}ms`));
+                }, effectiveTimeoutMs);
+            }
+            if (opts?.signal) {
+                onAbort = () => {
+                    finishReject(createAbortError(opts.signal));
+                };
+                opts.signal.addEventListener("abort", onAbort, { once: true });
+            }
+            let sock;
+            try {
+                sock = tls.connect(tlsOptions);
+                // Disable Nagle's algorithm immediately to avoid Delayed ACK stalls on sequential frames (e.g. ACID Tx).
+                sock.setNoDelay(true);
+            }
+            catch (err) {
+                finishReject(new LunaDBConnectionError(`Failed to initiate TLS connection: ${err?.message ?? String(err)}`, { cause: err }));
+                return;
+            }
+            this.socket = sock;
+            sock.on("data", (chunk) => {
+                this.rx.append(chunk);
+                this.tryProcessResponse();
+            });
+            sock.on("error", (err) => {
+                const connErr = new LunaDBConnectionError(`Socket error: ${err.message}`, { cause: err });
+                if (!settled) {
+                    finishReject(connErr);
+                }
+                else {
+                    this.handleClosed(connErr);
+                }
+            });
+            sock.on("close", () => {
+                const closeErr = new LunaDBConnectionError("Socket closed by peer");
+                if (!settled) {
+                    finishReject(closeErr);
+                }
+                else {
+                    this.handleClosed(closeErr);
+                }
+            });
+            sock.once("secureConnect", async () => {
+                if (settled || this.isClosed)
+                    return;
+                sock.setNoDelay(true);
+                try {
+                    const authFrame = buildFrame(CMD_AUTHENTICATE, authArg(username, "username"), authArg(password, "password"));
+                    const res = await this.sendFrame(authFrame, {
+                        timeoutMs: effectiveTimeoutMs,
+                    });
+                    if (res.status !== STATUS_OK) {
+                        finishReject(new LunaDBError(res.status, res.message));
+                        return;
                     }
-                });
+                    this.authenticatedUser = username;
+                    finishResolve();
+                }
+                catch (err) {
+                    finishReject(err instanceof Error
+                        ? err
+                        : new LunaDBConnectionError(String(err)));
+                }
             });
         });
     }
-    close() {
-        var _a;
+    handleClosed(err) {
+        const wasClosed = this.isClosed;
         this.isClosed = true;
-        (_a = this.socket) === null || _a === void 0 ? void 0 : _a.destroy();
+        this.rx.clear();
+        if (this.connectAbort) {
+            const abortFn = this.connectAbort;
+            this.connectAbort = null;
+            abortFn(err);
+        }
+        this.failAllPending(err);
+        if (!wasClosed && this.onCloseCallback) {
+            const cb = this.onCloseCallback;
+            this.onCloseCallback = null;
+            cb();
+        }
     }
+    clearRequestHooks(req) {
+        if (req.timer) {
+            clearTimeout(req.timer);
+            req.timer = null;
+        }
+        if (req.signal && req.onAbort) {
+            req.signal.removeEventListener("abort", req.onAbort);
+            req.onAbort = null;
+        }
+    }
+    failAllPending(err) {
+        if (this.activeRequest) {
+            const req = this.activeRequest;
+            this.activeRequest = null;
+            this.clearRequestHooks(req);
+            req.reject(err);
+        }
+        while (this.sendQueue.length > 0) {
+            const req = this.sendQueue.shift();
+            this.clearRequestHooks(req);
+            req.reject(err);
+        }
+    }
+    tryProcessResponse() {
+        while (this.rx.length >= 5) {
+            if (!this.activeRequest) {
+                // Unexpected unsolicited bytes on a lockstep connection indicate framing desync.
+                this.close(new LunaDBProtocolError("Received unexpected unsolicited data from server"));
+                return;
+            }
+            const msgLen = this.rx.peekUInt32LE(1);
+            if (msgLen > MAX_STRING_LEN) {
+                this.close(new LunaDBProtocolError(`Response message length (${msgLen} bytes) exceeds maximum allowed limit (${MAX_STRING_LEN} bytes)`));
+                return;
+            }
+            const reqForDataLen = 5 + msgLen + 4;
+            if (this.rx.length < reqForDataLen) {
+                return;
+            }
+            const dataLen = this.rx.peekUInt32LE(5 + msgLen);
+            if (dataLen > MAX_BYTES_LEN) {
+                this.close(new LunaDBProtocolError(`Response data length (${dataLen} bytes) exceeds maximum allowed limit (${MAX_BYTES_LEN} bytes)`));
+                return;
+            }
+            if (msgLen + dataLen > MAX_TOTAL_PAYLOAD_LEN) {
+                this.close(new LunaDBProtocolError(`Total response payload (${msgLen + dataLen} bytes) exceeds maximum allowed limit (${MAX_TOTAL_PAYLOAD_LEN} bytes)`));
+                return;
+            }
+            const totalLen = reqForDataLen + dataLen;
+            if (this.rx.length < totalLen) {
+                return;
+            }
+            const frameBuf = this.rx.consume(totalLen);
+            const status = frameBuf[0];
+            const message = frameBuf.toString("utf8", 5, 5 + msgLen);
+            const data = dataLen === 0
+                ? EMPTY_BUFFER
+                : frameBuf.subarray(reqForDataLen, totalLen);
+            const req = this.activeRequest;
+            this.activeRequest = null;
+            this.clearRequestHooks(req);
+            req.resolve({ status, message, data });
+            if (serverWillCloseConnection(status, message)) {
+                // Server closes the socket immediately; reject any queued requests without writing to it.
+                this.close(new LunaDBError(status, message));
+                return;
+            }
+            if (this.sendQueue.length > 0) {
+                this.pumpNext();
+            }
+        }
+    }
+    onSocketWriteDone = (err) => {
+        if (err) {
+            this.close(new LunaDBConnectionError(`Socket write failed: ${err.message}`, {
+                cause: err,
+            }));
+        }
+    };
+    dispatchActiveRequest(next) {
+        this.activeRequest = next;
+        if (next.timeoutMs > 0) {
+            next.timer = setTimeout(() => {
+                if (this.activeRequest === next) {
+                    this.close(new LunaDBTimeoutError(`Request timed out after ${next.timeoutMs}ms`));
+                }
+            }, next.timeoutMs);
+        }
+        if (next.signal) {
+            next.onAbort = () => {
+                const abortErr = createAbortError(next.signal);
+                if (this.activeRequest === next) {
+                    // Request already hit the wire; stream state is indeterminate, so close socket.
+                    this.close(abortErr);
+                }
+            };
+            next.signal.addEventListener("abort", next.onAbort, { once: true });
+        }
+        this.socket.write(next.frame, this.onSocketWriteDone);
+    }
+    pumpNext() {
+        if (this.activeRequest || this.isClosed || !this.socket) {
+            return;
+        }
+        const next = this.sendQueue.shift();
+        if (!next) {
+            return;
+        }
+        // Remove queued abort listener before checking aborted state or installing active hook.
+        this.clearRequestHooks(next);
+        if (next.signal?.aborted) {
+            const abortErr = createAbortError(next.signal);
+            next.reject(abortErr);
+            this.pumpNext();
+            return;
+        }
+        this.dispatchActiveRequest(next);
+    }
+    sendFrame(frame, opts) {
+        if (this.isClosed || !this.socket || this.socket.destroyed) {
+            return Promise.reject(new LunaDBConnectionError("Connection is closed"));
+        }
+        if (opts?.signal?.aborted) {
+            return Promise.reject(createAbortError(opts.signal));
+        }
+        return new Promise((resolve, reject) => {
+            const req = {
+                frame,
+                timeoutMs: opts?.timeoutMs ?? 0,
+                signal: opts?.signal,
+                resolve,
+                reject,
+                timer: null,
+                onAbort: null,
+            };
+            // Fast path: connection idle and queue empty -> write directly without queue push/shift or double listener bind.
+            if (!this.activeRequest && this.sendQueue.length === 0) {
+                this.dispatchActiveRequest(req);
+                return;
+            }
+            // If waiting in queue and aborted before hitting wire, remove cleanly without closing socket.
+            if (opts?.signal) {
+                const onQueuedAbort = () => {
+                    const idx = this.sendQueue.indexOf(req);
+                    if (idx !== -1) {
+                        this.sendQueue.splice(idx, 1);
+                        this.clearRequestHooks(req);
+                        req.reject(createAbortError(opts.signal));
+                    }
+                };
+                req.onAbort = onQueuedAbort;
+                opts.signal.addEventListener("abort", onQueuedAbort, { once: true });
+            }
+            this.sendQueue.push(req);
+            if (!this.activeRequest) {
+                this.pumpNext();
+            }
+        });
+    }
+    close(reason) {
+        const err = reason ?? new LunaDBConnectionError("Connection closed");
+        this.handleClosed(err);
+        if (this.socket && !this.socket.destroyed) {
+            this.socket.destroy();
+        }
+    }
+}
+function createAbortError(signal) {
+    if (signal.reason instanceof Error) {
+        return signal.reason;
+    }
+    const err = new Error(typeof signal.reason === "string"
+        ? signal.reason
+        : "Operation was aborted");
+    err.name = "AbortError";
+    return err;
 }
 // --- Stateful Transaction Class ---
 export class Tx {
-    constructor(client, conn) {
+    client;
+    conn;
+    closed = false;
+    id;
+    constructor(client, conn, txId) {
         this.client = client;
         this.conn = conn;
-        this.closed = false;
+        this.id = txId;
     }
-    execute(frame) {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (this.closed)
-                throw new Error("Transaction is already closed");
-            try {
-                const res = yield this.conn.sendFrame(frame);
-                if (res.status !== STATUS_OK)
-                    throw new Error(res.message);
-                return res;
-            }
-            catch (err) {
-                this.closed = true;
-                this.client.release(this.conn);
-                throw err;
-            }
-        });
-    }
-    collectionItemSet(col_1, value_1) {
-        return __awaiter(this, arguments, void 0, function* (col, value, key = "") {
-            const frame = buildFrame(CMD_COLLECTION_ITEM_SET, col, key, BSON.serialize(value));
-            const res = yield this.execute(frame);
-            return { Message: res.message };
-        });
-    }
-    collectionItemSetMany(col, items) {
-        return __awaiter(this, void 0, void 0, function* () {
-            const frame = buildFrame(CMD_COLLECTION_ITEM_SET_MANY, col, BSON.serialize({ array: items }));
-            const res = yield this.execute(frame);
-            return { Message: res.message };
-        });
-    }
-    collectionItemUpdate(col, key, patch) {
-        return __awaiter(this, void 0, void 0, function* () {
-            const frame = buildFrame(CMD_COLLECTION_ITEM_UPDATE, col, key, BSON.serialize(patch));
-            const res = yield this.execute(frame);
-            return { Message: res.message };
-        });
-    }
-    collectionItemUpdateMany(col, items) {
-        return __awaiter(this, void 0, void 0, function* () {
-            const frame = buildFrame(CMD_COLLECTION_ITEM_UPDATE_MANY, col, BSON.serialize({ array: items }));
-            const res = yield this.execute(frame);
-            return { Message: res.message };
-        });
-    }
-    collectionItemDelete(col, key) {
-        return __awaiter(this, void 0, void 0, function* () {
-            const frame = buildFrame(CMD_COLLECTION_ITEM_DELETE, col, key);
-            const res = yield this.execute(frame);
-            return { Message: res.message };
-        });
-    }
-    collectionItemDeleteMany(col, keys) {
-        return __awaiter(this, void 0, void 0, function* () {
-            const frame = buildFrame(CMD_COLLECTION_ITEM_DELETE_MANY, col, keys);
-            const res = yield this.execute(frame);
-            return { Message: res.message };
-        });
-    }
-    collectionUpdateWhere(col, query, patch) {
-        return __awaiter(this, void 0, void 0, function* () {
-            const frame = buildFrame(CMD_COLLECTION_UPDATE_WHERE, col, BSON.serialize(query), BSON.serialize(patch));
-            const res = yield this.execute(frame);
-            return { Message: res.message };
-        });
-    }
-    collectionDeleteWhere(col, query) {
-        return __awaiter(this, void 0, void 0, function* () {
-            const frame = buildFrame(CMD_COLLECTION_DELETE_WHERE, col, BSON.serialize(query));
-            const res = yield this.execute(frame);
-            return { Message: res.message };
-        });
-    }
-    rollback() {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (this.closed)
-                return { Message: "Already closed" };
-            const frame = Buffer.from([CMD_ROLLBACK]);
-            const res = yield this.conn.sendFrame(frame);
+    abortLocal() {
+        if (!this.closed) {
             this.closed = true;
-            this.client.release(this.conn);
-            return { Message: res.message };
-        });
+            this.client.discardConnection(this.conn);
+        }
     }
-    commit() {
-        return __awaiter(this, void 0, void 0, function* () {
-            if (this.closed)
-                throw new Error("Transaction is already closed");
-            const frame = Buffer.from([CMD_COMMIT]);
-            const res = yield this.conn.sendFrame(frame);
-            this.closed = true;
-            this.client.release(this.conn);
-            if (res.status !== STATUS_OK)
-                throw new Error(res.message);
-            return { Message: res.message };
-        });
+    async execute(frame, opts, allowNotFound = false) {
+        if (this.closed) {
+            throw new LunaDBConnectionError("Transaction is already closed");
+        }
+        let res;
+        try {
+            res = await this.conn.sendFrame(frame, {
+                timeoutMs: opts?.timeoutMs ?? this.client.defaultRequestTimeoutMs,
+                signal: opts?.signal,
+            });
+        }
+        catch (err) {
+            // Transport / framing / timeout / abort error -> server rolls back on disconnect.
+            this.abortLocal();
+            throw err;
+        }
+        if (serverWillCloseConnection(res.status, res.message)) {
+            if (res.status === STATUS_UNAUTHORIZED) {
+                this.client.markUnauthenticated();
+            }
+            this.abortLocal();
+            throw new LunaDBError(res.status, res.message);
+        }
+        if (res.status !== STATUS_OK &&
+            !(allowNotFound && res.status === STATUS_NOT_FOUND)) {
+            // Logical server error: keep transaction OPEN and connection ALIVE
+            // so the caller can invoke rollback() explicitly.
+            throw new LunaDBError(res.status, res.message);
+        }
+        return res;
+    }
+    /** Retrieves an item inside the transaction (Read-Your-Own-Writes). */
+    async collectionItemGet(col, key, opts) {
+        const frame = buildStr2Frame(CMD_COLLECTION_ITEM_GET, col, "collection", key, "key");
+        const res = await this.execute(frame, opts, true);
+        if (res.status === STATUS_NOT_FOUND) {
+            return { found: false, message: res.message, value: null };
+        }
+        return {
+            found: true,
+            message: res.message,
+            value: this.client.deserializeBSON(res.data),
+        };
+    }
+    async collectionItemSet(col, value, key = "", opts) {
+        const frame = buildStr2BytesFrame(CMD_COLLECTION_ITEM_SET, col, "collection", key, "key", this.client.serializeBSON(value), "document");
+        const res = await this.execute(frame, opts);
+        const data = res.data.length > 0 ? this.client.deserializeBSON(res.data) : undefined;
+        return { Message: res.message, message: res.message, data };
+    }
+    async collectionItemSetMany(col, items, opts) {
+        const frame = buildStrBytesFrame(CMD_COLLECTION_ITEM_SET_MANY, col, "collection", this.client.serializeBSON({ array: items }), "items");
+        const res = await this.execute(frame, opts);
+        return { Message: res.message, message: res.message };
+    }
+    async collectionItemUpdate(col, key, patch, opts) {
+        const frame = buildStr2BytesFrame(CMD_COLLECTION_ITEM_UPDATE, col, "collection", key, "key", this.client.serializeBSON(patch), "patch");
+        const res = await this.execute(frame, opts);
+        return { Message: res.message, message: res.message };
+    }
+    async collectionItemUpdateMany(col, items, opts) {
+        const frame = buildStrBytesFrame(CMD_COLLECTION_ITEM_UPDATE_MANY, col, "collection", this.client.serializeBSON({ array: items }), "items");
+        const res = await this.execute(frame, opts);
+        return { Message: res.message, message: res.message };
+    }
+    async collectionItemDelete(col, key, opts) {
+        const frame = buildStr2Frame(CMD_COLLECTION_ITEM_DELETE, col, "collection", key, "key");
+        const res = await this.execute(frame, opts);
+        return { Message: res.message, message: res.message };
+    }
+    async collectionItemDeleteMany(col, keys, opts) {
+        const frame = buildFrame(CMD_COLLECTION_ITEM_DELETE_MANY, strArg(col, "collection"), keysArg(keys));
+        const res = await this.execute(frame, opts);
+        return { Message: res.message, message: res.message };
+    }
+    async collectionUpdateWhere(col, query, patch, opts) {
+        const frame = buildFrame(CMD_COLLECTION_UPDATE_WHERE, strArg(col, "collection"), bytesArg(this.client.serializeBSON(query), "query"), bytesArg(this.client.serializeBSON(patch), "patch"));
+        const res = await this.execute(frame, opts);
+        return { Message: res.message, message: res.message };
+    }
+    async collectionDeleteWhere(col, query, opts) {
+        const frame = buildFrame(CMD_COLLECTION_DELETE_WHERE, strArg(col, "collection"), bytesArg(this.client.serializeBSON(query), "query"));
+        const res = await this.execute(frame, opts);
+        return { Message: res.message, message: res.message };
+    }
+    async rollback(opts) {
+        if (this.closed) {
+            return { Message: "Already closed", message: "Already closed" };
+        }
+        this.closed = true;
+        let res;
+        try {
+            res = await this.conn.sendFrame(FRAME_ROLLBACK, {
+                timeoutMs: opts?.timeoutMs ?? this.client.defaultRequestTimeoutMs,
+                signal: opts?.signal,
+            });
+        }
+        catch (err) {
+            this.client.discardConnection(this.conn);
+            throw err;
+        }
+        if (serverWillCloseConnection(res.status, res.message)) {
+            if (res.status === STATUS_UNAUTHORIZED) {
+                this.client.markUnauthenticated();
+            }
+            this.client.discardConnection(this.conn);
+            throw new LunaDBError(res.status, res.message);
+        }
+        this.client.release(this.conn);
+        if (res.status !== STATUS_OK) {
+            throw new LunaDBError(res.status, res.message);
+        }
+        return { Message: res.message, message: res.message };
+    }
+    async commit(opts) {
+        if (this.closed) {
+            throw new LunaDBConnectionError("Transaction is already closed");
+        }
+        this.closed = true;
+        let res;
+        try {
+            res = await this.conn.sendFrame(FRAME_COMMIT, {
+                timeoutMs: opts?.timeoutMs ?? this.client.defaultRequestTimeoutMs,
+                signal: opts?.signal,
+            });
+        }
+        catch (err) {
+            this.client.discardConnection(this.conn);
+            throw err;
+        }
+        if (serverWillCloseConnection(res.status, res.message)) {
+            if (res.status === STATUS_UNAUTHORIZED) {
+                this.client.markUnauthenticated();
+            }
+            this.client.discardConnection(this.conn);
+            throw new LunaDBError(res.status, res.message);
+        }
+        // Server clears CurrentTransactionID before tm.Commit, so even on logical commit
+        // failure the connection is clean and can safely return to the pool.
+        this.client.release(this.conn);
+        if (res.status !== STATUS_OK) {
+            throw new LunaDBError(res.status, res.message);
+        }
+        return { Message: res.message, message: res.message };
     }
 }
 // --- Main Client (Connection Pool Manager) ---
 export class LunaDBClient {
-    constructor(host, port, username, password, serverCertPath, rejectUnauthorized = true, poolSize = 100) {
-        this.host = host;
-        this.port = port;
-        this.username = username;
-        this.password = password;
-        this.serverCertPath = serverCertPath;
-        this.rejectUnauthorized = rejectUnauthorized;
-        this.poolSize = poolSize;
-        this.pool = [];
-        this.waiters = [];
-        this.activeConnections = 0;
-    }
-    connect() {
-        return __awaiter(this, void 0, void 0, function* () {
-            const testConn = yield this.acquire();
-            this.release(testConn);
-        });
-    }
-    close() {
-        for (const conn of this.pool)
-            conn.close();
-        this.pool = [];
-        this.activeConnections = 0;
-        for (const waiter of this.waiters)
-            waiter.reject(new Error("Client closed"));
-        this.waiters = [];
-    }
-    acquire() {
-        return __awaiter(this, void 0, void 0, function* () {
-            this.pool = this.pool.filter((c) => !c.isClosed);
-            if (this.pool.length > 0)
-                return this.pool.pop();
-            if (this.activeConnections < this.poolSize) {
-                this.activeConnections++;
-                const conn = new LunaDBConnection();
-                try {
-                    yield conn.connect(this.host, this.port, this.username, this.password, this.serverCertPath, this.rejectUnauthorized);
-                    conn.socket.once("close", () => {
-                        this.activeConnections--;
-                        this.pool = this.pool.filter((c) => c !== conn);
-                    });
-                    return conn;
-                }
-                catch (err) {
-                    this.activeConnections--;
-                    throw new Error(`LunaDB connection failed: ${err.message}`);
-                }
-            }
-            return new Promise((resolve, reject) => {
-                this.waiters.push({ resolve, reject });
-            });
-        });
-    }
-    release(conn) {
-        if (conn.isClosed) {
-            if (this.waiters.length > 0) {
-                const waiter = this.waiters.shift();
-                this.acquire().then(waiter.resolve).catch(waiter.reject);
-            }
-            return;
-        }
-        if (this.waiters.length > 0) {
-            const waiter = this.waiters.shift();
-            waiter.resolve(conn);
+    host;
+    port;
+    username;
+    password;
+    serverCertPath;
+    inlineCA;
+    servername;
+    rejectUnauthorized;
+    poolSize;
+    connectTimeoutMs;
+    defaultRequestTimeoutMs;
+    acquireTimeoutMs;
+    bsonSerializeOptions;
+    bsonDeserializeOptions;
+    cachedCA;
+    closed = false;
+    authenticated = false;
+    authedUser = null;
+    allConnections = new Set();
+    inFlightDials = new Set();
+    idlePool = [];
+    inUse = new Set();
+    waiters = [];
+    constructor(hostOrOptions, port, username, password, serverCertPath, rejectUnauthorized = true, poolSize = DEFAULT_POOL_SIZE) {
+        let opts;
+        if (typeof hostOrOptions === "object" && hostOrOptions !== null) {
+            opts = hostOrOptions;
         }
         else {
-            this.pool.push(conn);
+            opts = {
+                host: hostOrOptions,
+                port: port,
+                username,
+                password,
+                serverCertPath,
+                rejectUnauthorized,
+                poolSize,
+            };
+        }
+        const resolvedPoolSize = opts.poolSize ?? DEFAULT_POOL_SIZE;
+        if (!Number.isFinite(resolvedPoolSize) || resolvedPoolSize < 1) {
+            throw new RangeError("poolSize must be a positive integer >= 1");
+        }
+        this.host = opts.host;
+        this.port = opts.port;
+        this.username = opts.username ?? "";
+        this.password = opts.password ?? "";
+        this.serverCertPath = opts.serverCertPath ?? null;
+        this.inlineCA = opts.ca;
+        this.servername = opts.servername;
+        this.rejectUnauthorized = opts.rejectUnauthorized ?? true;
+        this.poolSize = Math.floor(resolvedPoolSize);
+        this.connectTimeoutMs =
+            opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+        this.defaultRequestTimeoutMs =
+            opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+        this.acquireTimeoutMs =
+            opts.acquireTimeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS;
+        this.bsonSerializeOptions = {
+            ignoreUndefined: true,
+            ...opts.bsonSerializeOptions,
+        };
+        const deserOpts = { ...opts.bsonDeserializeOptions };
+        if (deserOpts.useBigInt64 === true) {
+            // js-bson v7 forbids combining useBigInt64: true with promoteLongs: false / promoteValues: false.
+            delete deserOpts.promoteLongs;
+        }
+        else if (deserOpts.promoteLongs === undefined) {
+            deserOpts.promoteLongs = true;
+        }
+        this.bsonDeserializeOptions = deserOpts;
+    }
+    get isAuthenticatedSession() {
+        return this.authenticated && !this.closed;
+    }
+    get authenticatedUser() {
+        return this.authenticated && !this.closed ? this.authedUser : null;
+    }
+    markUnauthenticated() {
+        this.authenticated = false;
+        this.authedUser = null;
+    }
+    /** @internal */
+    serializeBSON(doc) {
+        return BSON.serialize(doc, this.bsonSerializeOptions);
+    }
+    /** @internal */
+    deserializeBSON(buf) {
+        if (buf.length === 0) {
+            throw new LunaDBProtocolError("Empty BSON payload from server");
+        }
+        return BSON.deserialize(buf, this.bsonDeserializeOptions);
+    }
+    validateCredentials() {
+        if (!this.username || !this.password) {
+            throw new LunaDBProtocolError("Username and password are required");
+        }
+        const userLen = Buffer.byteLength(this.username, "utf8");
+        const passLen = Buffer.byteLength(this.password, "utf8");
+        if (userLen > MAX_AUTH_FIELD_LEN) {
+            throw new LunaDBProtocolError(`Username exceeds maximum length (${MAX_AUTH_FIELD_LEN} bytes)`);
+        }
+        if (passLen > MAX_BCRYPT_PASSWORD_BYTES) {
+            throw new LunaDBProtocolError(`Password exceeds maximum bcrypt length (${MAX_BCRYPT_PASSWORD_BYTES} bytes)`);
         }
     }
-    execute(frame, parser) {
-        return __awaiter(this, void 0, void 0, function* () {
-            const conn = yield this.acquire();
-            try {
-                const res = yield conn.sendFrame(frame);
-                if (res.status !== STATUS_OK && res.status !== STATUS_NOT_FOUND) {
-                    throw new Error(`${getStatusString(res.status)}: ${res.message}`);
+    buildTLSOptions() {
+        if (this.cachedCA === undefined) {
+            if (this.inlineCA !== undefined) {
+                const list = Array.isArray(this.inlineCA)
+                    ? this.inlineCA
+                    : [this.inlineCA];
+                if (list.length === 0) {
+                    throw new LunaDBConnectionError("CA certificate list cannot be empty");
                 }
-                this.release(conn);
-                return parser(res);
+                for (const item of list) {
+                    const text = Buffer.isBuffer(item) ? item.toString("utf8") : item;
+                    if (!text.includes("BEGIN CERTIFICATE")) {
+                        throw new LunaDBConnectionError("Invalid PEM CA certificate provided");
+                    }
+                }
+                this.cachedCA = list;
             }
-            catch (err) {
-                conn.close();
-                this.release(conn);
-                throw err;
+            else if (this.serverCertPath) {
+                const pemData = fs.readFileSync(this.serverCertPath);
+                if (!pemData.toString("utf8").includes("BEGIN CERTIFICATE")) {
+                    throw new LunaDBConnectionError(`Invalid PEM certificate in '${this.serverCertPath}'`);
+                }
+                this.cachedCA = [pemData];
             }
+        }
+        const opts = {
+            host: this.host,
+            port: this.port,
+            minVersion: "TLSv1.2",
+            rejectUnauthorized: this.rejectUnauthorized,
+        };
+        const sni = this.servername ?? (net.isIP(this.host) === 0 ? this.host : undefined);
+        if (sni) {
+            opts.servername = sni;
+        }
+        if (this.cachedCA) {
+            opts.ca = this.cachedCA;
+        }
+        return opts;
+    }
+    async connect(opts) {
+        if (this.closed) {
+            throw new LunaDBConnectionError("Client is closed");
+        }
+        this.validateCredentials();
+        const conn = await this.acquire(opts);
+        this.release(conn);
+    }
+    close() {
+        if (this.closed)
+            return;
+        this.closed = true;
+        this.authenticated = false;
+        this.authedUser = null;
+        this.password = "";
+        const closeErr = new LunaDBConnectionError("Client closed");
+        while (this.waiters.length > 0) {
+            const w = this.waiters.shift();
+            this.settleWaiterReject(w, closeErr);
+        }
+        const snapshot = [
+            ...Array.from(this.allConnections),
+            ...Array.from(this.inFlightDials),
+        ];
+        this.allConnections.clear();
+        this.inFlightDials.clear();
+        this.idlePool.length = 0;
+        this.inUse.clear();
+        for (const conn of snapshot) {
+            conn.close(closeErr);
+        }
+    }
+    clearWaiterHooks(w) {
+        if (w.timer) {
+            clearTimeout(w.timer);
+            w.timer = null;
+        }
+        if (w.signal && w.onAbort) {
+            w.signal.removeEventListener("abort", w.onAbort);
+            w.onAbort = null;
+        }
+    }
+    settleWaiterResolve(w, conn) {
+        if (w.settled)
+            return false;
+        w.settled = true;
+        this.clearWaiterHooks(w);
+        w.resolve(conn);
+        return true;
+    }
+    settleWaiterReject(w, err) {
+        if (w.settled)
+            return;
+        w.settled = true;
+        this.clearWaiterHooks(w);
+        w.reject(err);
+    }
+    async dialFreshConnection(opts) {
+        this.validateCredentials();
+        const tlsOptions = this.buildTLSOptions();
+        const conn = new LunaDBConnection();
+        this.inFlightDials.add(conn);
+        try {
+            await conn.connect(tlsOptions, this.username, this.password, this.connectTimeoutMs, () => {
+                // Invoked asynchronously or synchronously when socket closes.
+                this.onSocketClosed(conn);
+            }, opts);
+        }
+        catch (err) {
+            this.inFlightDials.delete(conn);
+            this.drainWaiters();
+            throw err instanceof Error
+                ? err
+                : new LunaDBConnectionError(String(err));
+        }
+        finally {
+            this.inFlightDials.delete(conn);
+        }
+        if (this.closed) {
+            conn.close(new LunaDBConnectionError("Client closed"));
+            throw new LunaDBConnectionError("Client closed");
+        }
+        this.allConnections.add(conn);
+        this.authenticated = true;
+        this.authedUser = conn.authenticatedUser;
+        return conn;
+    }
+    onSocketClosed(conn) {
+        const removedAll = this.allConnections.delete(conn);
+        const idleIdx = this.idlePool.indexOf(conn);
+        if (idleIdx !== -1) {
+            this.idlePool.splice(idleIdx, 1);
+        }
+        const removedInUse = this.inUse.delete(conn);
+        if (removedAll || idleIdx !== -1 || removedInUse) {
+            this.drainWaiters();
+        }
+    }
+    drainWaiters() {
+        if (this.closed)
+            return;
+        while (this.waiters.length > 0) {
+            // 1. Hand off healthy idle connections first (LIFO).
+            let idleConn;
+            while (this.idlePool.length > 0) {
+                const candidate = this.idlePool.pop();
+                if (!candidate.isClosed && this.allConnections.has(candidate)) {
+                    idleConn = candidate;
+                    break;
+                }
+                this.allConnections.delete(candidate);
+            }
+            if (idleConn) {
+                const w = this.waiters.shift();
+                if (w.settled) {
+                    this.idlePool.push(idleConn);
+                    continue;
+                }
+                this.inUse.add(idleConn);
+                this.settleWaiterResolve(w, idleConn);
+                continue;
+            }
+            // 2. If capacity is available, dial a new connection for the head waiter.
+            if (this.allConnections.size + this.inFlightDials.size < this.poolSize) {
+                const w = this.waiters.shift();
+                if (w.settled) {
+                    continue;
+                }
+                this.dialFreshConnection(w.signal ? { signal: w.signal } : undefined).then((conn) => {
+                    if (w.settled || this.closed) {
+                        if (this.closed) {
+                            this.discardConnection(conn);
+                        }
+                        else {
+                            this.inUse.add(conn);
+                            this.release(conn);
+                        }
+                        return;
+                    }
+                    this.inUse.add(conn);
+                    this.settleWaiterResolve(w, conn);
+                }, (err) => {
+                    this.settleWaiterReject(w, err);
+                });
+                continue;
+            }
+            break;
+        }
+    }
+    async acquire(opts) {
+        if (this.closed) {
+            throw new LunaDBConnectionError("Client is closed");
+        }
+        if (opts?.signal?.aborted) {
+            throw createAbortError(opts.signal);
+        }
+        // 1. Pop healthy idle connection (LIFO).
+        while (this.idlePool.length > 0) {
+            const candidate = this.idlePool.pop();
+            if (!candidate.isClosed && this.allConnections.has(candidate)) {
+                this.inUse.add(candidate);
+                return candidate;
+            }
+            this.allConnections.delete(candidate);
+        }
+        // 2. Dial fresh connection if under poolSize limit.
+        if (this.allConnections.size + this.inFlightDials.size < this.poolSize) {
+            const conn = await this.dialFreshConnection(opts);
+            if (this.closed || conn.isClosed) {
+                this.discardConnection(conn);
+                throw new LunaDBConnectionError("Client is closed");
+            }
+            this.inUse.add(conn);
+            return conn;
+        }
+        // 3. Queue waiter with AcquireTimeout & AbortSignal support.
+        const acquireTimeout = opts?.timeoutMs ?? this.acquireTimeoutMs;
+        return new Promise((resolve, reject) => {
+            const waiter = {
+                resolve,
+                reject,
+                settled: false,
+                timer: null,
+                signal: opts?.signal,
+                onAbort: null,
+            };
+            const removeFromQueue = () => {
+                const idx = this.waiters.indexOf(waiter);
+                if (idx !== -1) {
+                    this.waiters.splice(idx, 1);
+                }
+            };
+            if (acquireTimeout > 0) {
+                waiter.timer = setTimeout(() => {
+                    removeFromQueue();
+                    this.settleWaiterReject(waiter, new LunaDBTimeoutError(`Timed out waiting for connection from pool after ${acquireTimeout}ms`));
+                }, acquireTimeout);
+            }
+            if (opts?.signal) {
+                waiter.onAbort = () => {
+                    removeFromQueue();
+                    this.settleWaiterReject(waiter, createAbortError(opts.signal));
+                };
+                opts.signal.addEventListener("abort", waiter.onAbort, { once: true });
+            }
+            this.waiters.push(waiter);
         });
     }
-    begin() {
-        return __awaiter(this, void 0, void 0, function* () {
-            const conn = yield this.acquire();
-            try {
-                const frame = Buffer.from([CMD_BEGIN]);
-                const res = yield conn.sendFrame(frame);
-                if (res.status !== STATUS_OK)
-                    throw new Error(res.message);
-                return new Tx(this, conn);
+    /** @internal Returns a healthy connection to the pool (idempotent per borrow). */
+    release(conn) {
+        if (!this.inUse.delete(conn)) {
+            return;
+        }
+        if (this.closed || conn.isClosed || !this.allConnections.has(conn)) {
+            this.discardConnection(conn);
+            return;
+        }
+        this.idlePool.push(conn);
+        this.drainWaiters();
+    }
+    /** @internal Closes and removes a broken connection from the pool and wakes waiters. */
+    discardConnection(conn) {
+        this.inUse.delete(conn);
+        const idleIdx = this.idlePool.indexOf(conn);
+        if (idleIdx !== -1) {
+            this.idlePool.splice(idleIdx, 1);
+        }
+        this.allConnections.delete(conn);
+        if (!conn.isClosed) {
+            conn.close();
+        }
+        this.drainWaiters();
+    }
+    async execute(frame, parser, opts, allowNotFound = false) {
+        const conn = await this.acquire(opts);
+        let res;
+        try {
+            res = await conn.sendFrame(frame, {
+                timeoutMs: opts?.timeoutMs ?? this.defaultRequestTimeoutMs,
+                signal: opts?.signal,
+            });
+        }
+        catch (err) {
+            this.discardConnection(conn);
+            throw err;
+        }
+        if (serverWillCloseConnection(res.status, res.message)) {
+            if (res.status === STATUS_UNAUTHORIZED) {
+                this.markUnauthenticated();
             }
-            catch (err) {
-                conn.close();
+            this.discardConnection(conn);
+            throw new LunaDBError(res.status, res.message);
+        }
+        // Release healthy connection BEFORE invoking parser(res) or throwing logical errors,
+        // so parser failures never double-release or close another caller's live socket.
+        this.release(conn);
+        if (res.status !== STATUS_OK &&
+            !(allowNotFound && res.status === STATUS_NOT_FOUND)) {
+            throw new LunaDBError(res.status, res.message);
+        }
+        return parser(res);
+    }
+    // =========================================================================
+    // TRANSACTIONS
+    // =========================================================================
+    async begin(opts) {
+        const conn = await this.acquire(opts);
+        let res;
+        try {
+            res = await conn.sendFrame(FRAME_BEGIN, {
+                timeoutMs: opts?.timeoutMs ?? this.defaultRequestTimeoutMs,
+                signal: opts?.signal,
+            });
+        }
+        catch (err) {
+            this.discardConnection(conn);
+            throw err;
+        }
+        if (res.status !== STATUS_OK) {
+            if (serverWillCloseConnection(res.status, res.message)) {
+                if (res.status === STATUS_UNAUTHORIZED) {
+                    this.markUnauthenticated();
+                }
+                this.discardConnection(conn);
+            }
+            else {
                 this.release(conn);
-                throw err;
             }
-        });
+            throw new LunaDBError(res.status, res.message);
+        }
+        return new Tx(this, conn, res.data.toString("utf8"));
     }
-    collectionCreate(col) {
-        return this.execute(buildFrame(CMD_COLLECTION_CREATE, col), (r) => ({
+    // =========================================================================
+    // COLLECTION & INDEX MANAGEMENT
+    // =========================================================================
+    async collectionCreate(col, opts) {
+        return this.execute(buildFrame(CMD_COLLECTION_CREATE, strArg(col, "collection")), (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    async collectionDelete(col, opts) {
+        return this.execute(buildFrame(CMD_COLLECTION_DELETE, strArg(col, "collection")), (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    async collectionList(opts) {
+        return this.execute(FRAME_COLLECTION_LIST, (r) => (this.deserializeBSON(r.data).list ?? []), opts);
+    }
+    async collectionIndexCreate(col, field, opts) {
+        return this.execute(buildFrame(CMD_COLLECTION_INDEX_CREATE, strArg(col, "collection"), strArg(field, "field")), (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    async collectionIndexDelete(col, field, opts) {
+        return this.execute(buildFrame(CMD_COLLECTION_INDEX_DELETE, strArg(col, "collection"), strArg(field, "field")), (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    async collectionIndexList(col, opts) {
+        return this.execute(buildFrame(CMD_COLLECTION_INDEX_LIST, strArg(col, "collection")), (r) => (this.deserializeBSON(r.data).list ?? []), opts);
+    }
+    // =========================================================================
+    // COLLECTION ITEM CRUD & QUERYING
+    // =========================================================================
+    async collectionItemSet(col, value, key = "", opts) {
+        const frame = buildStr2BytesFrame(CMD_COLLECTION_ITEM_SET, col, "collection", key, "key", this.serializeBSON(value), "document");
+        return this.execute(frame, (r) => this.deserializeBSON(r.data), opts);
+    }
+    async collectionItemSetMany(col, items, opts) {
+        const frame = buildStrBytesFrame(CMD_COLLECTION_ITEM_SET_MANY, col, "collection", this.serializeBSON({ array: items }), "items");
+        return this.execute(frame, (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    async collectionItemUpdate(col, key, patch, opts) {
+        const frame = buildStr2BytesFrame(CMD_COLLECTION_ITEM_UPDATE, col, "collection", key, "key", this.serializeBSON(patch), "patch");
+        return this.execute(frame, (r) => ({
             Message: r.message,
-        }));
+            message: r.message,
+            data: r.data.length > 0 ? this.deserializeBSON(r.data) : undefined,
+        }), opts);
     }
-    collectionDelete(col) {
-        return this.execute(buildFrame(CMD_COLLECTION_DELETE, col), (r) => ({
-            Message: r.message,
-        }));
+    async collectionItemUpdateMany(col, items, opts) {
+        const frame = buildStrBytesFrame(CMD_COLLECTION_ITEM_UPDATE_MANY, col, "collection", this.serializeBSON({ array: items }), "items");
+        return this.execute(frame, (r) => {
+            let failedKeys;
+            if (r.data.length > 0) {
+                const decoded = this.deserializeBSON(r.data);
+                if (Array.isArray(decoded.failed_keys)) {
+                    failedKeys = decoded.failed_keys;
+                }
+            }
+            return { Message: r.message, message: r.message, failedKeys };
+        }, opts);
     }
-    collectionList() {
-        return this.execute(Buffer.from([CMD_COLLECTION_LIST]), (r) => BSON.deserialize(r.data).list);
-    }
-    collectionIndexCreate(col, field) {
-        return this.execute(buildFrame(CMD_COLLECTION_INDEX_CREATE, col, field), (r) => ({ Message: r.message }));
-    }
-    // ¡Aquí está la función que faltaba!
-    collectionIndexDelete(col, field) {
-        return this.execute(buildFrame(CMD_COLLECTION_INDEX_DELETE, col, field), (r) => ({ Message: r.message }));
-    }
-    collectionIndexList(col) {
-        return this.execute(buildFrame(CMD_COLLECTION_INDEX_LIST, col), (r) => BSON.deserialize(r.data).list);
-    }
-    collectionItemSet(col, value, key = "") {
-        const frame = buildFrame(CMD_COLLECTION_ITEM_SET, col, key, BSON.serialize(value));
-        return this.execute(frame, (r) => BSON.deserialize(r.data));
-    }
-    collectionItemSetMany(col, items) {
-        const frame = buildFrame(CMD_COLLECTION_ITEM_SET_MANY, col, BSON.serialize({ array: items }));
-        return this.execute(frame, (r) => ({ Message: r.message }));
-    }
-    collectionItemUpdate(col, key, patch) {
-        const frame = buildFrame(CMD_COLLECTION_ITEM_UPDATE, col, key, BSON.serialize(patch));
-        return this.execute(frame, (r) => ({ Message: r.message }));
-    }
-    collectionItemDelete(col, key) {
-        return this.execute(buildFrame(CMD_COLLECTION_ITEM_DELETE, col, key), (r) => ({ Message: r.message }));
-    }
-    collectionItemDeleteMany(col, keys) {
-        return this.execute(buildFrame(CMD_COLLECTION_ITEM_DELETE_MANY, col, keys), (r) => ({ Message: r.message }));
-    }
-    collectionItemGet(col, key) {
-        return this.execute(buildFrame(CMD_COLLECTION_ITEM_GET, col, key), (r) => {
-            if (r.status === STATUS_NOT_FOUND)
+    async collectionItemGet(col, key, opts) {
+        return this.execute(buildStr2Frame(CMD_COLLECTION_ITEM_GET, col, "collection", key, "key"), (r) => {
+            if (r.status === STATUS_NOT_FOUND) {
                 return { found: false, message: r.message, value: null };
+            }
             return {
                 found: true,
                 message: r.message,
-                value: BSON.deserialize(r.data),
+                value: this.deserializeBSON(r.data),
             };
-        });
+        }, opts, true);
     }
-    collectionQuery(col, query) {
-        const frame = buildFrame(CMD_COLLECTION_QUERY, col, BSON.serialize(query));
-        return this.execute(frame, (r) => BSON.deserialize(r.data).results);
+    async collectionItemDelete(col, key, opts) {
+        return this.execute(buildStr2Frame(CMD_COLLECTION_ITEM_DELETE, col, "collection", key, "key"), (r) => ({ Message: r.message, message: r.message }), opts);
     }
-    collectionUpdateWhere(col, query, patch) {
-        const frame = buildFrame(CMD_COLLECTION_UPDATE_WHERE, col, BSON.serialize(query), BSON.serialize(patch));
-        return this.execute(frame, (r) => ({ Message: r.message }));
+    async collectionItemDeleteMany(col, keys, opts) {
+        return this.execute(buildFrame(CMD_COLLECTION_ITEM_DELETE_MANY, strArg(col, "collection"), keysArg(keys)), (r) => ({ Message: r.message, message: r.message }), opts);
     }
-    collectionDeleteWhere(col, query) {
-        const frame = buildFrame(CMD_COLLECTION_DELETE_WHERE, col, BSON.serialize(query));
-        return this.execute(frame, (r) => ({ Message: r.message }));
+    /** Streams all documents in a collection (root only). */
+    async collectionItemList(col, opts) {
+        return this.execute(buildFrame(CMD_COLLECTION_ITEM_LIST, strArg(col, "collection")), (r) => (this.deserializeBSON(r.data).results ?? []), opts);
+    }
+    async collectionQuery(col, query, opts) {
+        const frame = buildStrBytesFrame(CMD_COLLECTION_QUERY, col, "collection", this.serializeBSON(query), "query");
+        return this.execute(frame, (r) => {
+            const decoded = this.deserializeBSON(r.data);
+            if (decoded.results === null || decoded.results === undefined) {
+                return [];
+            }
+            return decoded.results;
+        }, opts);
+    }
+    async collectionUpdateWhere(col, query, patch, opts) {
+        const frame = buildFrame(CMD_COLLECTION_UPDATE_WHERE, strArg(col, "collection"), bytesArg(this.serializeBSON(query), "query"), bytesArg(this.serializeBSON(patch), "patch"));
+        return this.execute(frame, (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    async collectionDeleteWhere(col, query, opts) {
+        const frame = buildFrame(CMD_COLLECTION_DELETE_WHERE, strArg(col, "collection"), bytesArg(this.serializeBSON(query), "query"));
+        return this.execute(frame, (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    // =========================================================================
+    // USER MANAGEMENT & ADMIN COMMANDS
+    // =========================================================================
+    /** Rotates targetUsername's password (root only). */
+    async changeUserPassword(targetUsername, newPassword, opts) {
+        if (Buffer.byteLength(newPassword, "utf8") > MAX_BCRYPT_PASSWORD_BYTES) {
+            throw new LunaDBProtocolError(`Password exceeds maximum bcrypt length (${MAX_BCRYPT_PASSWORD_BYTES} bytes)`);
+        }
+        return this.execute(buildFrame(CMD_CHANGE_USER_PASSWORD, authArg(targetUsername, "target username"), authArg(newPassword, "new password")), (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    /** Creates a new RBAC user (requires root or explicit "_system": "write"). */
+    async userCreate(username, password, permissions, opts) {
+        if (Buffer.byteLength(password, "utf8") > MAX_BCRYPT_PASSWORD_BYTES) {
+            throw new LunaDBProtocolError(`Password exceeds maximum bcrypt length (${MAX_BCRYPT_PASSWORD_BYTES} bytes)`);
+        }
+        return this.execute(buildFrame(CMD_USER_CREATE, authArg(username, "username"), authArg(password, "password"), bytesArg(this.serializeBSON(permissions ?? {}), "permissions")), (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    /** Replaces a non-root user's RBAC permissions map. */
+    async userUpdate(username, permissions, opts) {
+        return this.execute(buildFrame(CMD_USER_UPDATE, authArg(username, "username"), bytesArg(this.serializeBSON(permissions ?? {}), "permissions")), (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    /** Deletes a non-root user and immediately invalidates their active sessions. */
+    async userDelete(username, opts) {
+        return this.execute(buildFrame(CMD_USER_DELETE, authArg(username, "username")), (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    /** Triggers an atomic cross-shard hot backup on the server (root only). */
+    async backup(opts) {
+        return this.execute(FRAME_BACKUP, (r) => ({ Message: r.message, message: r.message }), opts);
+    }
+    /** Restores the server from a backup filename inside backups/ (root only). */
+    async restore(backupName, opts) {
+        return this.execute(buildFrame(CMD_RESTORE, strArg(backupName, "backup name")), (r) => ({ Message: r.message, message: r.message }), opts);
     }
 }
 export default LunaDBClient;

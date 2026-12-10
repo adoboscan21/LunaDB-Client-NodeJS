@@ -1,332 +1,523 @@
-# LunaDB Node.js Client 🐈
+# LunaDB Node.js / TypeScript Client SDK
 
-An asynchronous, connection-pooled Node.js client for interacting with the **LunaDB** database via its secure, TLS-based BSON binary protocol. This library is designed to be highly concurrent, robust, and ergonomically friendly for TypeScript and JavaScript developers.
+The official asynchronous, connection-pooled, TypeScript-first Node.js client (`lunadb-client`) for **LunaDB** over its mandatory TLS 1.2+ Little-Endian BSON binary protocol. Implements **100% parity with all 27 server commands**, single-shard 1PC / multi-shard 2PC ACID transactions with Read-Your-Own-Writes, 1-to-N `lookups`, `EXPLAIN`, exact `int64 > 2^53` fidelity (`Long` or opt-in `BigInt`), per-call timeouts, and `AbortSignal`.
 
 ---
 
-## 📖 Getting Started
+## Table of Contents
 
-### Installation
+1. [Installation & Requirements](#1-installation--requirements)
+2. [Connection, TLS, Login, BSON & Connection Pool](#2-connection-tls-login-bson--connection-pool)
+3. [Complete Reference (All 27 Commands)](#3-complete-reference-all-27-commands)
+   - [Collections & Secondary Indexes](#collections--secondary-indexes)
+   - [Single & Bulk CRUD](#single--bulk-crud)
+   - [Query Engine (Filters, Sorting, Aggregations, Lookups & `EXPLAIN`)](#query-engine-filters-sorting-aggregations-lookups--explain)
+   - [BSON Type Fidelity & `int64 > 2^53`](#bson-type-fidelity--int64--253)
+   - [ACID Transactions (`Tx`)](#acid-transactions-tx)
+   - [User Administration, Backup & Restore](#user-administration-backup--restore)
+4. [Per-Call Timeouts, `AbortSignal` & Error Hierarchy](#4-per-call-timeouts-abortsignal--error-hierarchy)
+5. [Build & Test Scripts](#5-build--test-scripts)
+
+---
+
+## 1. Installation & Requirements
+
+- **Node.js `>= 20.19.0`** (aligned with `bson@^7.2.0`)
+- **ES Modules (`"type": "module"`):** Shipped as native ESM with full TypeScript declarations (`exports` maps `import` -> `./lunadb-client.js` and `types` -> `./lunadb-client.d.ts`, compatible with TypeScript `"moduleResolution": "NodeNext"`).
 
 ```bash
 npm install lunadb-client
-````
+```
 
-### Connection and Basic Operations
+Both named and default imports are supported:
 
-The `LunaDBClient` class automatically manages a **Connection Pool** (default: 100 sockets) under the hood to handle massive concurrency without blocking the Node.js event loop.
+```ts
+import { LunaDBClient, Long, LunaDBError } from "lunadb-client";
+// or: import LunaDBClient from "lunadb-client";
+```
 
-```JavaScript
+---
+
+## 2. Connection, TLS, Login, BSON & Connection Pool
+
+### `LunaDBClientOptions` Reference
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `host` | `string` | *(required)* | Server hostname, IPv4 (`"127.0.0.1"`), or IPv6 literal (`"::1"`). |
+| `port` | `number` | *(required)* | Server TCP/TLS port (typically `5876`). |
+| `username` | `string` | `""` | Account username (`<= 1024` UTF-8 bytes). |
+| `password` | `string` | `""` | Account password (`<= 72` UTF-8 bytes, matching server `bcrypt` ceiling). |
+| `serverCertPath` | `string \| null` | `null` | Filesystem path to a PEM-encoded CA or server certificate file. |
+| `ca` | `string \| Buffer \| Array<string \| Buffer>` | `undefined` | In-memory PEM CA certificate(s); takes precedence over or combines cleanly without reading from disk. |
+| `servername` | `string` | `undefined` | Explicit TLS SNI / hostname override for certificate verification. |
+| `rejectUnauthorized` | `boolean` | `true` | Validates the server certificate chain against `ca`/`serverCertPath` or system CAs. **Keep `true` in production.** |
+| `poolSize` | `number` | `5` | Maximum concurrent pooled authenticated TLS connections. |
+| `connectTimeoutMs` | `number` | `10000` | Timeout in ms for TCP connect, TLS 1.2+ handshake, and `AUTH`. |
+| `requestTimeoutMs` | `number` | `30000` | Default per-operation request timeout in ms (overridable per call via `OperationOptions`). |
+| `acquireTimeoutMs` | `number` | `10000` | Maximum wait time in ms to acquire a connection slot when the pool is saturated. |
+| `bsonSerializeOptions` | `SerializeOptions` | `{ ignoreUndefined: true }` | `bson` v7 serialization options (`ignoreUndefined: true` is applied by default so `undefined` fields are omitted rather than stored as `null`). |
+| `bsonDeserializeOptions` | `DeserializeOptions` | `{ promoteLongs: true }` | `bson` v7 deserialization options. Passing `{ useBigInt64: true }` opts into native `BigInt` decoding for 64-bit integers. |
+
+> **Backwards Compatibility:** The legacy positional constructor `new LunaDBClient(host, port, username?, password?, serverCertPath?, rejectUnauthorized?, poolSize?)` remains supported, though the options-object constructor is recommended for new code.
+
+### End-to-End Quick Start
+
+```ts
 import { LunaDBClient } from "lunadb-client";
 
-// Server Configuration
-const DB_HOST = "127.0.0.1";
-const DB_PORT = 5876;
-const DB_USER = "admin";
-const DB_PASS = "adminpass";
+const client = new LunaDBClient({
+  host: "127.0.0.1", // Supports IPv4, DNS hostnames, and IPv6 literals ("::1")
+  port: 5876,
+  username: "admin",
+  password: "adminpass",
+  serverCertPath: "./certificates/server.crt",
+  rejectUnauthorized: true,
+  poolSize: 10,
+  connectTimeoutMs: 10_000,
+  requestTimeoutMs: 30_000,
+  acquireTimeoutMs: 10_000,
+});
 
-// Initialize the client
-// Parameters: host, port, user, pass, certPath, rejectUnauthorized, poolSize
-const client = new LunaDBClient(
-  DB_HOST,
-  DB_PORT,
-  DB_USER,
-  DB_PASS,
-  null,  // serverCertPath (Provide your CA cert in production)
-  false, // rejectUnauthorized (Set to true in production)
-  100    // poolSize (Number of concurrent TLS sockets)
+await client.connect();
+console.log(
+  `Authenticated=${client.isAuthenticatedSession}, user=${client.authenticatedUser}`,
 );
 
-async function runExample() {
-  try {
-    // 1. Establish the connection pool
-    await client.connect();
-    console.log(`✔ Connected and authenticated as: ${client.authenticatedUser}`);
-
-    const collName = "users";
-    await client.collectionCreate(collName);
-    console.log(`✔ Collection '${collName}' created.`);
-
-    // 2. Set an item (Auto-generates UUID if key is omitted)
-    const userValue = { name: "Elena", city: "Madrid", active: true };
-    const savedUser = await client.collectionItemSet(collName, userValue);
-    console.log(`✔ User set successfully with ID: ${savedUser._id}`);
-
-    // 3. Set an item with a specific explicit key
-    const specificKey = "user_marcos";
-    await client.collectionItemSet(
-      collName,
-      { name: "Marcos", city: "Bogota", active: true },
-      specificKey
-    );
-    console.log(`✔ User '${specificKey}' set successfully.`);
-
-    // 4. Retrieve the item back
-    const result = await client.collectionItemGet(collName, specificKey);
-    if (result.found) {
-      console.log("✔ Item retrieved:", result.value);
-    }
-  } catch (error) {
-    console.error("✖ Connection or operation error:", error.message);
-  } finally {
-    // Always close the pool when the application shuts down
-    client.close();
-    console.log("Connection pool closed.");
-  }
+try {
+  await client.collectionCreate("users");
+  const created = await client.collectionItemSet("users", {
+    name: "Elena",
+    age: 30,
+  });
+  console.log("Created _id:", created._id);
+} finally {
+  // close() is synchronous (void): destroys idle and in-flight sockets immediately
+  client.close();
 }
-
-runExample();
 ```
 
-### Stateful ACID Transactions
+### Pool & Transport Guarantees
 
-For operations that must either all succeed or all fail, LunaDB supports strict ACID transactions. Calling `begin()` locks a dedicated connection from the pool for your transaction block.
+- **Low latency (`TCP_NODELAY`):** Every TLS socket calls `socket.setNoDelay(true)` immediately after connecting, eliminating Nagle + Delayed ACK stalls on multi-step sequences such as transactions.
+- **No unsafe retries:** Dead idle sockets are transparently replaced on acquisition, but commands are **never retried automatically after writing bytes to the socket**, preventing duplicate execution of non-idempotent writes.
+- **Clean synchronous `close()`:** `client.close()` destroys all active, idle, and in-flight dialing sockets immediately, cancels pending timers, and rejects queued pool waiters with `LunaDBConnectionError`.
 
-```JavaScript
-async function transactionExample() {
-  await client.connect();
+---
 
-  // Start a transaction (returns a dedicated Tx object)
-  const tx = await client.begin();
-  
-  try {
-    // Perform operations using the 'tx' instance, NOT the 'client' instance
-    await tx.collectionItemUpdate("accounts", "acc1", { balance: 50 });
-    await tx.collectionItemUpdate("accounts", "acc2", { balance: 150 });
+## 3. Complete Reference (All 27 Commands)
 
-    // If all operations succeed, commit the changes to disk
-    await tx.commit();
-    console.log("✔ Transaction committed successfully.");
-  } catch (error) {
-    // If any operation fails, roll back all changes safely
-    await tx.rollback();
-    console.error("✖ Transaction failed, changes were rolled back.");
-  } finally {
-    client.close();
-  }
-}
+All public command methods on `LunaDBClient` and `Tx` are `async` (client-side validation failures always reject the returned `Promise` rather than throwing synchronously) and accept an optional trailing `opts?: OperationOptions` (`{ timeoutMs?: number; signal?: AbortSignal }`).
+
+### Collections & Secondary Indexes
+
+```ts
+// Create a collection (auto-creates primary _id index)
+await client.collectionCreate("orders");
+
+// List accessible user collections
+const collections: string[] = await client.collectionList();
+
+// Create on-disk B-Tree secondary indexes (automatically backfilled across shards,
+// including auxiliary _idx_ci_ index for O(1) per-shard LIKE 'prefix%')
+await client.collectionIndexCreate("orders", "customer_id");
+await client.collectionIndexCreate("orders", "amount");
+await client.collectionIndexCreate("orders", "code");
+await client.collectionIndexCreate("orders", "meta.tier");
+
+// List indexed fields
+const indexes: string[] = await client.collectionIndexList("orders");
+
+// Drop an index or collection
+await client.collectionIndexDelete("orders", "meta.tier");
+await client.collectionDelete("temp_collection");
 ```
 
 ---
 
-## 🎯 Massive Server-Side Mutations
+### Single & Bulk CRUD
 
-Update or delete thousands of records instantly using a query filter. The data never travels over the network; the LunaDB engine handles the B-Tree lookups and physical batching entirely internally.
+> **Parameter Order Note:** `collectionItemSet(col, value, key = "", opts?)` takes `value` **before** the optional `key` (omitting `key` or passing `""` auto-generates a UUIDv4).
 
-```JavaScript
-// Update Where: Set status to 'Shipped' for all 'Pending' orders
-const updateQuery = {
-  filter: { field: "status", op: "=", value: "Pending" }
-};
-const patch = { status: "Shipped" };
-await client.collectionUpdateWhere("orders", updateQuery, patch);
-console.log("✔ All pending orders updated to shipped.");
+```ts
+interface Order {
+  _id?: string;
+  customer_id: string;
+  code: string;
+  amount: number;
+  status: string;
+  meta?: { tier?: string; region?: string };
+}
 
-// Delete Where: Delete all 'Cancelled' orders
-const deleteQuery = {
-  filter: { field: "status", op: "=", value: "Cancelled" }
-};
-await client.collectionDeleteWhere("orders", deleteQuery);
-console.log("✔ All cancelled orders purged.");
+// Insert with explicit key (MustNotExist — throws LunaDBError if key exists)
+const saved = await client.collectionItemSet<Order>(
+  "orders",
+  {
+    customer_id: "cust_1",
+    code: "ORD-100",
+    amount: 249.95,
+    status: "pending",
+    meta: { tier: "gold", region: "EU" },
+  },
+  "ord_100",
+);
+console.log("Stored doc:", saved._id, saved.code);
+
+// Insert with auto-generated UUID key
+const autoSaved = await client.collectionItemSet<Order>("orders", {
+  customer_id: "cust_1",
+  code: "ORD-AUTO",
+  amount: 50,
+  status: "paid",
+});
+console.log("Auto _id:", autoSaved._id);
+
+// Retrieve by key (never throws on STATUS_NOT_FOUND; returns { found, value, message })
+const got = await client.collectionItemGet<Order>("orders", "ord_100");
+if (got.found && got.value) {
+  console.log("Retrieved:", got.value.code, got.value.amount);
+}
+
+// Shallow partial update (preserves _id & created_at, refreshes updated_at)
+// Returns MutationResult<T> with { data, message, Message }
+const updated = await client.collectionItemUpdate<Order>("orders", "ord_100", {
+  status: "paid",
+});
+console.log("Updated doc:", updated.data);
+
+// Delete single document
+await client.collectionItemDelete("orders", "ord_100");
+
+// SetMany: bulk sharded insert
+await client.collectionItemSetMany<Order>("orders", [
+  { _id: "ord_1", customer_id: "cust_1", code: "ORD-001", amount: 120, status: "paid" },
+  { _id: "ord_2", customer_id: "cust_1", code: "ORD-002", amount: 350, status: "pending" },
+  { _id: "ord_3", customer_id: "cust_2", code: "ORD-003", amount: 80, status: "cancelled" },
+]);
+
+// UpdateMany: returns MutationResult with optional failedKeys: string[]
+const updMany = await client.collectionItemUpdateMany<Order>("orders", [
+  { _id: "ord_2", patch: { status: "paid" } },
+  { _id: "missing_id", patch: { status: "paid" } },
+]);
+console.log("Failed keys:", updMany.failedKeys); // ["missing_id"]
+
+// UpdateWhere & DeleteWhere (server streams in bounded 10k-key chunks)
+await client.collectionUpdateWhere<Order>(
+  "orders",
+  { filter: { field: "status", op: "=", value: "pending" } },
+  { status: "expired" },
+);
+
+await client.collectionDeleteWhere("orders", {
+  filter: { field: "status", op: "=", value: "cancelled" },
+});
+
+// DeleteMany: up to 100,000 keys per call
+await client.collectionItemDeleteMany("orders", ["ord_1", "ord_2"]);
+
+// CollectionItemList (root only): streams every document in a collection
+const allOrders = await rootClient.collectionItemList<Order>("orders");
+console.log("All orders count:", allOrders.length);
 ```
-
-_(Note: These methods are also fully supported within the `tx` Transaction object)._
 
 ---
 
-## 🔬 Advanced Queries with the `Query` Object
+### Query Engine (Filters, Sorting, Aggregations, Lookups & `EXPLAIN`)
 
-The `Query` interface is the most powerful feature of the client, allowing you to build complex, server-side queries. LunaDB executes these using in-memory B-Trees and Zero-Copy BSON streams, making them incredibly fast.
+`collectionQuery<T>(col, query, opts?)` unwraps `results` directly and normalizes empty/null results (`null` or `undefined`) to `[]`.
 
-### Query Parameters
+- **11 leaf operators:** `"="`, `"!="`, `">"`, `">="`, `"<"`, `"<="`, `"like"` (case-insensitive; `%` is the multi-character wildcard; **`_` is matched literally**), `"in"`, `"between"`, `"is null"`, `"is not null"`.
+- **3 logical operators:** `"and"`, `"or"`, `"not"` (no `$` prefix).
+- **Pagination defaults:** Document queries omitting `limit` default to (and cap at) `1000` rows; explicit `limit: 0` returns `[]`.
 
-- `filter` (object): Defines conditions to select items (like a `WHERE` clause).
+#### Compound Filters, Dot-Notation, Sorting, Pagination & Projection
 
-- `order_by` (array): Sorts the results based on one or more fields (`[{"field": "age", "direction": "desc"}]`).
-
-- `limit` (number): Restricts the maximum number of results returned.
-
-- `offset` (number): Skips a specified number of results. Highly optimized for Deep Pagination.
-
-- `count` (boolean): If `true`, returns a raw count of matching items.
-
-- `distinct` (string): Returns a list of unique values for the specified field.
-
-- `group_by` (array): Groups results by one or more fields to perform aggregations.
-
-- `aggregations` (object): Defines math functions to run on groups (e.g., `sum`, `avg`, `min`, `max`, `count`).
-
-- `having` (object): Filters the results _after_ grouping and aggregation (like a `HAVING` clause).
-
-- **`projection` (array of strings)**: Selects strictly which fields to return, reducing network traffic.
-
-- **`lookups` (array of objects)**: Enriches documents by performing server-side Hash Joins with other collections.
-
-### Building Filters
-
-The `filter` object is the core of your query. It can be a single condition or a nested structure using logical operators like `and`, `or`, and `not`.
-
-**Single Condition Structure:** `{ field: "field_name", op: "operator", value: ... }`
-
-|**Operator (op)**|**Description**|**Example value**|
-|---|---|---|
-|`=`|Equal to|`"some_string"` or `123`|
-|`!=`|Not equal to|`"some_string"` or `123`|
-|`>`|Greater than|`100`|
-|`>=`|Greater than or equal to|`100`|
-|`<`|Less than|`50`|
-|`<=`|Less than or equal to|`50`|
-|`like`|Regex-backed pattern matching (`%` is wildcard)|`"start%"` or `"%middle%"`|
-|`in`|Value is in a list of possibilities|`["value1", "value2"]`|
-|`between`|Value is between two values (inclusive)|`[10, 20]`|
-|`is null`|The field does not exist or is `null`|`true` (or any value)|
-|`is not null`|The field exists and is not `null`|`true` (or any value)|
-
-### Example: Complex Filter
-
-This query finds all users who are active and older than 30.
-
-```JavaScript
-const query = {
+```ts
+const rows = await client.collectionQuery<Order[]>("orders", {
   filter: {
     and: [
-      { field: "active", op: "=", value: true },
-      { field: "age", op: ">", value: 30 },
+      { field: "code", op: "like", value: "ord-%" },
+      { field: "amount", op: "between", value: [100, 1000] },
+      { field: "meta.tier", op: "in", value: ["gold", "platinum"] },
+      {
+        or: [
+          { field: "status", op: "=", value: "paid" },
+          { field: "priority", op: "is not null" },
+        ],
+      },
+      {
+        not: { field: "notes", op: "is null" },
+      },
     ],
   },
-};
-const results = await client.collectionQuery("users", query);
+  order_by: [{ field: "amount", direction: "desc" }],
+  limit: 25,
+  offset: 0,
+  projection: ["_id", "code", "amount", "meta.tier"], // _id included only when listed
+});
 ```
 
-### Joins and Data Enrichment with `lookups`
+#### `COUNT(*)`, `DISTINCT`, `GROUP BY`, All 5 Aggregations & `HAVING`
 
-The **`lookups`** parameter allows you to perform powerful, zero-copy server-side joins.
+```ts
+// COUNT(*) returns { count: number }
+const countRes = await client.collectionQuery<{ count: number }>("orders", {
+  filter: { field: "status", op: "=", value: "paid" },
+  count: true,
+});
+console.log("Paid orders:", countRes.count);
 
-```JavaScript
-// Enriches 'profiles' with data from 'users'
-const lookupQuery = {
+// DISTINCT
+const statuses = await client.collectionQuery<string[]>("orders", {
+  distinct: "status",
+  order_by: [{ field: "status", direction: "asc" }],
+});
+
+// GROUP BY + count / sum / avg / min / max + HAVING
+const stats = await client.collectionQuery<Array<Record<string, any>>>("orders", {
+  group_by: ["status"],
+  aggregations: {
+    order_count: { func: "count", field: "*" },
+    total_sales: { func: "sum", field: "amount" },
+    avg_amount:  { func: "avg", field: "amount" },
+    min_amount:  { func: "min", field: "amount" },
+    max_amount:  { func: "max", field: "amount" },
+  },
+  having: { field: "total_sales", op: ">=", value: 500 },
+  order_by: [{ field: "total_sales", direction: "desc" }],
+});
+```
+
+#### 1-to-N `lookups` (Single & Chained Joins) & `EXPLAIN`
+
+Every lookup stage always returns an **array** (`[]` if unmatched) under `as`.
+
+```ts
+// Chained 1-to-N lookup: orders -> customers -> regions
+const joined = await client.collectionQuery<any[]>("orders", {
+  filter: { field: "status", op: "=", value: "paid" },
   lookups: [
     {
-      from: "users",
-      localField: "user_id", // Field from the 'profiles' collection
-      foreignField: "_id",   // Field from the 'users' collection
-      as: "user_info",       // New field to store the joined user document
+      from: "customers",
+      localField: "customer_id",
+      foreignField: "_id",
+      as: "customer_docs",
+    },
+    {
+      from: "regions",
+      localField: "customer_docs.region_id",
+      foreignField: "_id",
+      as: "region_docs",
     },
   ],
-};
+  limit: 20,
+});
+console.log("First joined customer:", joined[0]?.customer_docs[0]);
 
-const enrichedProfiles = await client.collectionQuery("profiles", lookupQuery);
-```
-
-### Deep Query Example: Aggregations & Grouping
-
-```JavaScript
-const analyticsQuery = {
-  // 1. Group documents by the 'active' field
-  group_by: ["active"],
-
-  // 2. Define the aggregations to perform on each group
-  aggregations: {
-    userCount: { func: "count", field: "_id" }, // Count documents
-    maxAge: { func: "max", field: "age" },      // Find max age
-  },
-};
-
-const report = await client.collectionQuery("users", analyticsQuery);
+// EXPLAIN execution plan
+const plans = await client.collectionQuery<Array<Record<string, any>>>("orders", {
+  filter: { field: "code", op: "like", value: "ORD-00%" },
+  explain: true,
+});
+console.log("Execution plan:", plans[0]);
 ```
 
 ---
 
-## ⚡ API Reference
+### BSON Type Fidelity & `int64 > 2^53`
 
-### Connection and Session
+- **Default `ignoreUndefined: true`:** Enabled automatically in `BSON.serialize` so optional `undefined` properties in queries, inserts, and patches are omitted instead of stored as `null`.
+- **Re-exported BSON types:** `lunadb-client` re-exports `Long`, `Binary`, `Int32`, `Double`, and `Timestamp` directly from `bson` v7 so applications never suffer dual-package BSON mismatches.
+- **Exact `int64 > 2^53` (Default vs Opt-In `BigInt`):**
+  - When **writing**, both native `BigInt` (`9007199254740993n`) and `Long.fromString("9007199254740993")` serialize to BSON `Int64`.
+  - When **reading (default `promoteLongs: true`)**, 64-bit integers within `Number.MIN_SAFE_INTEGER..Number.MAX_SAFE_INTEGER` deserialize as JS `number`, while integers outside `±(2^53 - 1)` deserialize losslessly as `Long` (preventing silent IEEE-754 rounding).
+  - When **reading with opt-in `useBigInt64: true`**, all BSON `Int64` values deserialize as native JavaScript `bigint` (`promoteLongs` is automatically unset when `useBigInt64: true` is passed).
 
-- **`constructor(host, port, username?, password?, serverCertPath?, rejectUnauthorized?, poolSize?)`**: Creates a new client instance.
+```ts
+import { LunaDBClient, Long, Binary } from "lunadb-client";
 
-- **`connect(): Promise<void>`**: Establishes the TLS connection pool and authenticates.
+// Default mode: integers > 2^53 come back as Long
+const doc = await client.collectionItemSet("ledger", {
+  snowflake: Long.fromString("9007199254740993"),
+  raw: new Binary(Buffer.from([0xde, 0xad, 0xbe, 0xef])),
+  recorded: new Date("2026-12-10T12:00:00.000Z"),
+}, "evt_1");
 
-- **`close(): void`**: Closes all underlying socket connections.
+const res = await client.collectionItemGet("ledger", "evt_1");
+console.log("Long exact:", res.value.snowflake.toString()); // "9007199254740993"
 
-- **`isAuthenticatedSession`**: Boolean indicating if the client is authenticated.
+// Opt-in BigInt mode
+const bigIntClient = new LunaDBClient({
+  host: "127.0.0.1",
+  port: 5876,
+  username: "admin",
+  password: "adminpass",
+  serverCertPath: "./certificates/server.crt",
+  bsonDeserializeOptions: { useBigInt64: true },
+});
+await bigIntClient.connect();
+const biRes = await bigIntClient.collectionItemGet("ledger", "evt_1");
+console.log(typeof biRes.value.snowflake, biRes.value.snowflake); // "bigint" 9007199254740993n
+bigIntClient.close();
+```
 
-- **`authenticatedUser`**: String containing the username of the authenticated user.
-
-### Transaction Operations (`Tx` Object)
-
-- **`client.begin(): Promise<Tx>`**: Starts a new transaction and locks a connection.
-
-- **`tx.commit(): Promise<string>`**: Commits the transaction to disk.
-
-- **`tx.rollback(): Promise<string>`**: Discards changes and releases the connection.
-
-- **`tx.collectionItemUpdate(...)`**: (And other mutation methods) Execute operations within the transaction scope.
-
-### Collection & Index Operations
-
-- **`collectionCreate(name: string): Promise<string>`**: Creates a new bucket on disk.
-
-- **`collectionDelete(name: string): Promise<string>`**: Deletes a collection and its indexes.
-
-- **`collectionList(): Promise<string[]>`**: Lists all accessible collections.
-
-- **`collectionIndexCreate(coll: string, field: string): Promise<string>`**: Builds a B-Tree index in RAM.
-
-- **`collectionIndexDelete(coll: string, field: string): Promise<string>`**: Removes an index.
-
-- **`collectionIndexList(coll: string): Promise<string[]>`**: Lists all indexed fields for a collection.
-
-### Item (CRUD) Operations
-
-- **`collectionItemSet<T>(coll: string, value: T, key?: string): Promise<T>`**: Stores an item. Returns the saved BSON document.
-
-- **`collectionItemSetMany<T>(coll: string, items: T[]): Promise<string>`**: Stores multiple items via Group Commit.
-
-- **`collectionItemUpdate<T>(coll: string, key: string, patchValue: Partial<T>): Promise<string>`**: Partially updates a document using BSON patching.
-
-- **`collectionItemUpdateMany<T>(coll: string, items: { _id: string, patch: Partial<T> }[]): Promise<string>`**: Partially updates multiple items in a batch.
-
-- **`collectionItemGet<T>(coll: string, key: string): Promise<GetResult<T>>`**: Retrieves an item.
-
-- **`collectionItemDelete(coll: string, key: string): Promise<string>`**: Deletes a document.
-
-- **`collectionItemDeleteMany(coll: string, keys: string[]): Promise<string>`**: Deletes multiple items by key.
-
-### Mass Mutation Operations
-
-- **`collectionUpdateWhere<T>(coll: string, query: Query, patchValue: Partial<T>): Promise<string>`**: Mass updates all documents matching the query condition using a BSON patch.
-
-- **`collectionDeleteWhere(coll: string, query: Query): Promise<string>`**: Mass deletes all documents matching the query condition.
-
-### Query Operations
-
-- **`collectionQuery<T>(coll: string, query: Query): Promise<T>`**: Executes a complex query returning an array of documents, aggregations, or distinct values.
+> **Practical `JSON.stringify` Caveat with `useBigInt64: true`:** JavaScript's `JSON.stringify()` throws `TypeError: Do not know how to serialize a BigInt` on native `bigint` values. If you serialize query results to JSON in `useBigInt64` mode, supply a replacer: `JSON.stringify(obj, (_, v) => (typeof v === "bigint" ? v.toString() : v))`.
 
 ---
 
-## 🔒 Security Considerations
+### ACID Transactions (`Tx`)
 
-- **TLS is Mandatory**: LunaDB enforces TLS to encrypt data in transit.
+Calling `await client.begin(opts?)` pins a dedicated pooled TLS socket to a `Tx` instance until `commit()` or `rollback()` completes.
 
-- **Certificate Verification**: For production, always set `rejectUnauthorized` to `true` (the default) and provide a `serverCertPath` to prevent man-in-the-middle attacks.
+Available `Tx` properties and methods:
+- `tx.id` (`readonly string`)
+- `tx.collectionItemGet<T>(col, key, opts?)` (**Read-Your-Own-Writes**, returns `{ found, value, message }`)
+- `tx.collectionItemSet<T>(col, value, key?, opts?)` (returns `MutationResult<T>`)
+- `tx.collectionItemSetMany(col, items, opts?)`
+- `tx.collectionItemUpdate(col, key, patch, opts?)`
+- `tx.collectionItemUpdateMany(col, items, opts?)`
+- `tx.collectionItemDelete(col, key, opts?)`
+- `tx.collectionItemDeleteMany(col, keys, opts?)`
+- `tx.collectionUpdateWhere(col, query, patch, opts?)`
+- `tx.collectionDeleteWhere(col, query, opts?)`
+- `tx.commit(opts?)` / `tx.rollback(opts?)` (safe idempotent no-op if already closed)
+
+#### Strict Error Symmetry & Safe `Promise.all` Pipelining
+
+- **Logical server errors** (`STATUS_ERROR`, `STATUS_NOT_FOUND` on non-Get commands, `STATUS_BAD_REQUEST`, RBAC `STATUS_UNAUTHORIZED`) keep the transaction **open** and the socket **alive**, allowing your `catch` block to call `await tx.rollback()` cleanly.
+- **Transport/framing/timeout/abort errors, `STATUS_BAD_COMMAND`, or revoked sessions** immediately close the socket (triggering automatic server-side rollback), reject any queued operations in `Promise.all([tx.op1(), tx.op2()])` without writing to the dead socket, and release the pool slot once.
+
+```ts
+const tx = await client.begin();
+console.log("Started TX:", tx.id);
+
+try {
+  await tx.collectionItemSet("accounts", { balance: 500 }, "acc_1");
+
+  // Read-Your-Own-Writes before commit
+  const preview = await tx.collectionItemGet<{ balance: number }>("accounts", "acc_1");
+  console.log("Uncommitted balance:", preview.value?.balance);
+
+  // Concurrent promises on the same Tx serialize safely in FIFO order
+  await Promise.all([
+    tx.collectionItemUpdate("accounts", "acc_1", { balance: 650 }),
+    tx.collectionItemSet("audit_log", { account: "acc_1", delta: 150 }),
+  ]);
+
+  await tx.commit();
+} catch (err) {
+  await tx.rollback();
+  throw err;
+}
+```
 
 ---
 
-## ❤️ Support the Project
+### User Administration, Backup & Restore
 
-Hello! I'm **Adonay Boscán**, the developer behind **LunaDB**. This is a passionate open-source effort to build a modern, high-performance database engine from scratch.
+- `userCreate`, `userUpdate`, and `userDelete` require `root` or explicit `"_system": "write"` permission.
+- `changeUserPassword`, `backup`, `restore`, and `collectionItemList` are strictly **`root`-only** (requiring a `localhost` connection).
 
-If this project has helped you scale your applications, consider supporting its continued development. Your contributions allow me to maintain the codebase, implement new features, and keep the project thriving.
+```ts
+// Create an RBAC user (password <= 72 UTF-8 bytes)
+await rootClient.userCreate("analyst", "ReadOnly!2026", {
+  orders: "read",
+  customers: "read",
+});
 
-### How You Can Help
+// Replace a non-root user's permissions (active sessions refresh immediately)
+await rootClient.userUpdate("analyst", {
+  orders: "write",
+  customers: "read",
+});
 
-Every contribution, no matter the size, is a great help and is enormously appreciated.
+// Rotate password (root only; invalidates active sessions immediately)
+await rootClient.changeUserPassword("analyst", "RotatedPass!2026");
 
-**[Click here to donate via PayPal](https://paypal.me/AdonayB?locale.x=es_XC&country.x=VE)**
+// Delete non-root user (immediately revokes active sessions)
+await rootClient.userDelete("analyst");
 
-### Other Ways to Contribute
+// Hot unified backup (root only)
+const bkp = await rootClient.backup();
+console.log(bkp.message);
 
-- **Star the project** on GitHub.
+// Online restore from a filename in the server's backups/ directory (root only)
+const rst = await rootClient.restore("lunadb_backup_20261210_120000_123456_1.db");
+console.log(rst.message);
+```
 
-- **Share it** with your engineering team.
+---
 
-- **Report bugs** or request features by opening an issue.
+## 4. Per-Call Timeouts, `AbortSignal` & Error Hierarchy
+
+Pass `{ timeoutMs, signal }` (`OperationOptions`) to `connect()` or any command method. If `timeoutMs` fires or `signal` aborts while a request is in flight on the wire, the underlying socket is closed and discarded immediately so stale bytes never contaminate the pool. If aborted while queued before hitting the wire, the operation rejects cleanly without disrupting the connection.
+
+```ts
+import {
+  LunaDBError,
+  LunaDBTimeoutError,
+  LunaDBConnectionError,
+  LunaDBProtocolError,
+  STATUS_NOT_FOUND,
+} from "lunadb-client";
+
+const ac = new AbortController();
+setTimeout(() => ac.abort(new Error("Request cancelled")), 2_000);
+
+try {
+  await client.collectionQuery("orders", { count: true }, {
+    timeoutMs: 5_000,
+    signal: ac.signal,
+  });
+} catch (err) {
+  if (err instanceof LunaDBError) {
+    console.error(`Server error [${err.statusCode} ${err.status}]: ${err.serverMessage}`);
+  } else if (err instanceof LunaDBTimeoutError) {
+    console.error("Timed out:", err.message);
+  } else if (err instanceof LunaDBConnectionError) {
+    console.error("Transport/pool error:", err.message);
+  } else if (err instanceof LunaDBProtocolError) {
+    console.error("Client validation / framing error:", err.message);
+  } else if (err instanceof Error && err.name === "AbortError") {
+    console.error("Aborted:", err.message);
+  }
+}
+```
+
+### Error Classes & Status Constants
+
+| Class / Constant | Properties / Value | When Raised |
+|---|---|---|
+| `LunaDBError` | `statusCode`, `status`, `serverMessage` | Any non-OK logical status returned by the server (`STATUS_ERROR`, `STATUS_UNAUTHORIZED`, `STATUS_BAD_REQUEST`, `STATUS_BAD_COMMAND`, and **`STATUS_NOT_FOUND` on every command EXCEPT `collectionItemGet` and `tx.collectionItemGet`**). |
+| `LunaDBConnectionError` | `message`, `cause?` | Network/TLS failure, closed client/transaction, unexpected EOF, or socket destruction during `close()`. |
+| `LunaDBTimeoutError` | `message` | Exceeded `connectTimeoutMs`, `acquireTimeoutMs`, `requestTimeoutMs`, or per-call `timeoutMs`. |
+| `LunaDBProtocolError` | `message` | Client-side validation failure (e.g., password `> 72` bytes, payload `> MAX_TOTAL_PAYLOAD_LEN`, `> 100,000` delete keys) or malformed server frame. |
+| Status constants | `1..6` | `STATUS_OK` (`1`), `STATUS_NOT_FOUND` (`2`), `STATUS_ERROR` (`3`), `STATUS_BAD_COMMAND` (`4`), `STATUS_UNAUTHORIZED` (`5`), `STATUS_BAD_REQUEST` (`6`), plus `getStatusString(code)`. |
+| Limit constants | Protocol bounds | `MAX_AUTH_FIELD_LEN` (`1024`), `MAX_BCRYPT_PASSWORD_BYTES` (`72`), `MAX_STRING_LEN` (`32 MB`), `MAX_BYTES_LEN` (`64 MB`), `MAX_DELETE_KEYS_COUNT` (`100000`), `MAX_TOTAL_PAYLOAD_LEN` (`160 MB`). |
+
+---
+
+## 5. Build & Test Scripts
+
+```bash
+# Compile TypeScript -> lunadb-client.js + lunadb-client.d.ts
+npm run build
+
+# Strict TypeScript type checking (no emit)
+npm run typecheck
+
+# Run offline unit test suite (node:test)
+npm run test:unit
+
+# Run full integration suite against a running LunaDB server
+LUNADB_HOST=127.0.0.1 \
+LUNADB_PORT=5876 \
+LUNADB_USER=admin \
+LUNADB_PASS=adminpass \
+LUNADB_CERT=../LunaDB/certificates/server.crt \
+npm run test:integration
+
+# Build + run unit tests
+npm test
+```

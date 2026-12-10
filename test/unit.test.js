@@ -1,0 +1,1048 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
+import net from "node:net";
+import tls from "node:tls";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { BSON } from "bson";
+import {
+  LunaDBClient,
+  LunaDBError,
+  LunaDBConnectionError,
+  LunaDBTimeoutError,
+  LunaDBProtocolError,
+  Long,
+  STATUS_OK,
+  STATUS_NOT_FOUND,
+  STATUS_ERROR,
+  STATUS_UNAUTHORIZED,
+  MAX_BYTES_LEN,
+  MAX_DELETE_KEYS_COUNT,
+} from "../lunadb-client.js";
+
+function generateSelfSignedCert() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lunadb-node-test-"));
+  const keyPath = path.join(dir, "server.key");
+  const certPath = path.join(dir, "server.crt");
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-nodes",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "1",
+      "-subj",
+      "/CN=localhost",
+      "-addext",
+      "subjectAltName = DNS:localhost,IP:127.0.0.1,IP:::1",
+    ],
+    { stdio: "pipe" },
+  );
+  return {
+    dir,
+    keyPath,
+    certPath,
+    key: fs.readFileSync(keyPath),
+    cert: fs.readFileSync(certPath),
+    cleanup() {
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function encodeResp(status, message, data = Buffer.alloc(0)) {
+  const msgBuf = Buffer.from(message, "utf8");
+  const dataBuf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  const out = Buffer.allocUnsafe(1 + 4 + msgBuf.length + 4 + dataBuf.length);
+  let off = 0;
+  out.writeUInt8(status, off++);
+  out.writeUInt32LE(msgBuf.length, off);
+  off += 4;
+  msgBuf.copy(out, off);
+  off += msgBuf.length;
+  out.writeUInt32LE(dataBuf.length, off);
+  off += 4;
+  dataBuf.copy(out, off);
+  return out;
+}
+
+/**
+ * Simple framing reader helper for mock TLS server sockets.
+ */
+class SocketReader {
+  constructor(socket) {
+    this.socket = socket;
+    this.buf = Buffer.alloc(0);
+    this.waiters = [];
+    this.ended = false;
+    socket.on("data", (chunk) => {
+      this.buf = Buffer.concat([this.buf, chunk]);
+      this.flush();
+    });
+    socket.on("close", () => {
+      this.ended = true;
+      while (this.waiters.length > 0) {
+        this.waiters.shift().reject(new Error("EOF"));
+      }
+    });
+  }
+
+  flush() {
+    while (this.waiters.length > 0 && this.buf.length >= this.waiters[0].n) {
+      const w = this.waiters.shift();
+      const out = this.buf.subarray(0, w.n);
+      this.buf = this.buf.subarray(w.n);
+      w.resolve(out);
+    }
+  }
+
+  readExact(n) {
+    if (this.buf.length >= n) {
+      const out = this.buf.subarray(0, n);
+      this.buf = this.buf.subarray(n);
+      return Promise.resolve(out);
+    }
+    if (this.ended) return Promise.reject(new Error("EOF"));
+    return new Promise((resolve, reject) => {
+      this.waiters.push({ n, resolve, reject });
+    });
+  }
+
+  async readByte() {
+    return (await this.readExact(1)).readUInt8(0);
+  }
+
+  async readString() {
+    const len = (await this.readExact(4)).readUInt32LE(0);
+    return (await this.readExact(len)).toString("utf8");
+  }
+
+  async readBytes() {
+    const len = (await this.readExact(4)).readUInt32LE(0);
+    return this.readExact(len);
+  }
+}
+
+async function startMockTLSServer(certBundle, onCommand) {
+  let connectionCount = 0;
+  const activeSockets = new Set();
+
+  const server = tls.createServer(
+    { key: certBundle.key, cert: certBundle.cert, minVersion: "TLSv1.2" },
+    (socket) => {
+      connectionCount++;
+      activeSockets.add(socket);
+      socket.on("close", () => activeSockets.delete(socket));
+
+      const reader = new SocketReader(socket);
+      (async () => {
+        try {
+          while (!socket.destroyed) {
+            const cmd = await reader.readByte();
+            const keepOpen = await onCommand(socket, reader, cmd);
+            if (keepOpen === false) {
+              socket.end();
+              return;
+            }
+          }
+        } catch {
+          // client disconnected
+        }
+      })();
+    },
+  );
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+
+  return {
+    host: "127.0.0.1",
+    port: address.port,
+    get connectionCount() {
+      return connectionCount;
+    },
+    async close() {
+      for (const s of activeSockets) s.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+async function handleAuth(socket, reader, user = "admin", pass = "adminpass") {
+  const u = await reader.readString();
+  const p = await reader.readString();
+  if (u === user && p === pass) {
+    socket.write(encodeResp(STATUS_OK, `OK: Authenticated as '${u}'.`));
+    return true;
+  }
+  socket.write(encodeResp(STATUS_UNAUTHORIZED, "Authentication failed."));
+  return false;
+}
+
+const certs = generateSelfSignedCert();
+test.after(() => certs.cleanup());
+
+test("NODE-P0-01 & NODE-P0-04: Pool saturation wakes waiters on transport drop and keeps healthy socket on logical error", async () => {
+  let listCalls = 0;
+  let setCalls = 0;
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 7) {
+      await reader.readString();
+      await reader.readString();
+      await reader.readBytes();
+      setCalls++;
+      if (setCalls === 1) {
+        // Logical error: duplicate key -> socket MUST stay alive!
+        socket.write(encodeResp(STATUS_ERROR, "ERROR: Key already exists"));
+        return true;
+      }
+      // Second call: abrupt socket drop while waiter is queued!
+      socket.destroy();
+      return false;
+    }
+    if (cmd === 3) {
+      listCalls++;
+      const data = BSON.serialize({ list: ["orders"] });
+      socket.write(encodeResp(STATUS_OK, "OK", data));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+    acquireTimeoutMs: 2000,
+  });
+
+  try {
+    await client.connect();
+    assert.equal(client.isAuthenticatedSession, true);
+    assert.equal(client.authenticatedUser, "admin");
+    assert.equal(srv.connectionCount, 1);
+
+    // 1. Logical server error must throw LunaDBError and REUSE the same healthy TLS socket!
+    await assert.rejects(
+      () => client.collectionItemSet("orders", { a: 1 }, "dup"),
+      (err) => err instanceof LunaDBError && err.statusCode === STATUS_ERROR,
+    );
+    const list1 = await client.collectionList();
+    assert.deepEqual(list1, ["orders"]);
+    assert.equal(
+      srv.connectionCount,
+      1,
+      "Healthy TLS socket must not be destroyed on logical server error",
+    );
+
+    // 2. PoolSize=1 saturation: req1 drops socket while req2 is waiting -> req2 MUST wake up & heal!
+    const p1 = client.collectionItemSet("orders", { a: 2 }, "drop");
+    const p2 = client.collectionList();
+    await assert.rejects(p1, (err) => err instanceof LunaDBConnectionError);
+    const list2 = await p2;
+    assert.deepEqual(list2, ["orders"]);
+    assert.equal(listCalls, 2);
+    assert.equal(srv.connectionCount, 2);
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("NODE-P0-02 & NODE-P0-06: Tx keeps transaction open on logical error for explicit rollback, and cleans up on transport drop", async () => {
+  let rollbacks = 0;
+  let commits = 0;
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 25) {
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-node-1")));
+      return true;
+    }
+    if (cmd === 9) {
+      await reader.readString();
+      const key = await reader.readString();
+      if (key === "missing") {
+        socket.write(encodeResp(STATUS_NOT_FOUND, "NOT FOUND"));
+      } else {
+        socket.write(
+          encodeResp(STATUS_OK, "OK", BSON.serialize({ _id: key, ryw: true })),
+        );
+      }
+      return true;
+    }
+    if (cmd === 14) {
+      await reader.readString();
+      await reader.readString();
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_NOT_FOUND, "NOT FOUND: missing key"));
+      return true;
+    }
+    if (cmd === 27) {
+      rollbacks++;
+      socket.write(encodeResp(STATUS_OK, "OK: rolled back"));
+      return true;
+    }
+    if (cmd === 26) {
+      commits++;
+      if (commits === 1) {
+        socket.destroy(); // drop mid-commit!
+        return false;
+      }
+      socket.write(encodeResp(STATUS_OK, "OK: committed"));
+      return true;
+    }
+    if (cmd === 3) {
+      socket.write(encodeResp(STATUS_OK, "OK", BSON.serialize({ list: ["ok"] })));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+    acquireTimeoutMs: 2000,
+  });
+
+  try {
+    await client.connect();
+
+    // 1. Logical error inside Tx -> Tx stays open, rollback reaches server cleanly!
+    const tx = await client.begin();
+    assert.equal(tx.id, "tx-node-1");
+
+    const missingGet = await tx.collectionItemGet("items", "missing");
+    assert.equal(missingGet.found, false);
+
+    const hitGet = await tx.collectionItemGet("items", "k1");
+    assert.equal(hitGet.found, true);
+    assert.equal(hitGet.value.ryw, true);
+
+    await assert.rejects(
+      () => tx.collectionItemUpdate("items", "missing", { a: 1 }),
+      (err) => err instanceof LunaDBError && err.statusCode === STATUS_NOT_FOUND,
+    );
+
+    const rb = await tx.rollback();
+    assert.equal(rb.Message, "OK: rolled back");
+    assert.equal(rollbacks, 1);
+
+    // 2. Transport drop during commit -> releases slot cleanly and wakes waiter!
+    const tx2 = await client.begin();
+    const pendingList = client.collectionList();
+    await assert.rejects(() => tx2.commit(), LunaDBConnectionError);
+    const listAfterDrop = await pendingList;
+    assert.deepEqual(listAfterDrop, ["ok"]);
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("NODE-P0-03: STATUS_NOT_FOUND throws LunaDBError on mutations/queries without killing pooled sockets", async () => {
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 2 || cmd === 6) {
+      await reader.readString();
+      socket.write(encodeResp(STATUS_NOT_FOUND, "NOT FOUND: collection"));
+      return true;
+    }
+    if (cmd === 12) {
+      await reader.readString();
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_NOT_FOUND, "NOT FOUND: collection"));
+      return true;
+    }
+    if (cmd === 14) {
+      await reader.readString();
+      await reader.readString();
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_NOT_FOUND, "NOT FOUND: key"));
+      return true;
+    }
+    if (cmd === 9) {
+      await reader.readString();
+      await reader.readString();
+      socket.write(encodeResp(STATUS_NOT_FOUND, "NOT FOUND"));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+  });
+
+  try {
+    await client.connect();
+    await assert.rejects(
+      () => client.collectionDelete("ghost"),
+      (err) => err instanceof LunaDBError && err.statusCode === STATUS_NOT_FOUND,
+    );
+    await assert.rejects(
+      () => client.collectionIndexList("ghost"),
+      (err) => err instanceof LunaDBError && err.statusCode === STATUS_NOT_FOUND,
+    );
+    await assert.rejects(
+      () => client.collectionQuery("ghost", {}),
+      (err) => err instanceof LunaDBError && err.statusCode === STATUS_NOT_FOUND,
+    );
+    await assert.rejects(
+      () => client.collectionItemUpdate("col", "ghost", { a: 1 }),
+      (err) => err instanceof LunaDBError && err.statusCode === STATUS_NOT_FOUND,
+    );
+
+    // Only collectionItemGet allows NOT_FOUND -> { found: false }
+    const res = await client.collectionItemGet("col", "ghost");
+    assert.deepEqual(res, { found: false, message: "NOT FOUND", value: null });
+    assert.equal(srv.connectionCount, 1, "Socket must stay healthy throughout");
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("NODE-P1-01: Concurrent Promise.all on the same Tx executes strictly FIFO without crossing responses", async () => {
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 25) {
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-fifo")));
+      return true;
+    }
+    if (cmd === 7) {
+      await reader.readString();
+      const key = await reader.readString();
+      await reader.readBytes();
+      await new Promise((r) => setTimeout(r, 10));
+      socket.write(
+        encodeResp(STATUS_OK, `OK:${key}`, BSON.serialize({ _id: key })),
+      );
+      return true;
+    }
+    if (cmd === 26) {
+      socket.write(encodeResp(STATUS_OK, "OK: committed"));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+  });
+
+  try {
+    await client.connect();
+    const tx = await client.begin();
+    const results = await Promise.all([
+      tx.collectionItemSet("col", { i: 1 }, "k1"),
+      tx.collectionItemSet("col", { i: 2 }, "k2"),
+      tx.collectionItemSet("col", { i: 3 }, "k3"),
+      tx.collectionItemSet("col", { i: 4 }, "k4"),
+    ]);
+    assert.deepEqual(
+      results.map((r) => r.data._id),
+      ["k1", "k2", "k3", "k4"],
+    );
+    await tx.commit();
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("NODE-P1-02: Fragmented 1-byte TCP reads, anti-OOM bounds, and client-side frame limits", async () => {
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 3) {
+      // Send a valid response fragmented into 1-byte chunks!
+      const frame = encodeResp(
+        STATUS_OK,
+        "OK: fragmented",
+        BSON.serialize({ list: ["frag_a", "frag_b"] }),
+      );
+      for (let i = 0; i < frame.length; i++) {
+        socket.write(frame.subarray(i, i + 1));
+      }
+      return true;
+    }
+    if (cmd === 23) {
+      // Malicious oversized msgLen = 0xFFFFFFFF header -> client must abort immediately with LunaDBProtocolError
+      const bad = Buffer.alloc(9);
+      bad.writeUInt8(STATUS_OK, 0);
+      bad.writeUInt32LE(0xffffffff, 1);
+      bad.writeUInt32LE(0, 5);
+      socket.write(bad);
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+  });
+
+  try {
+    await client.connect();
+    const list = await client.collectionList();
+    assert.deepEqual(list, ["frag_a", "frag_b"]);
+
+    // Anti-OOM rejection on malicious response header
+    await assert.rejects(() => client.backup(), LunaDBProtocolError);
+
+    // Client-side validation limits before touching wire (must reject Promise, never throw synchronously)
+    const hugeKeys = new Array(MAX_DELETE_KEYS_COUNT + 1).fill("k");
+    await assert.rejects(
+      () => client.collectionItemDeleteMany("col", hugeKeys),
+      LunaDBProtocolError,
+    );
+    await assert.rejects(
+      () => client.userCreate("bob", "x".repeat(73), { orders: "read" }),
+      LunaDBProtocolError,
+    );
+    assert.throws(
+      () => new LunaDBClient({ host: "127.0.0.1", port: 5876, poolSize: 0 }),
+      RangeError,
+    );
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("NODE-P1-04: BSON fidelity (int64 > 2^53 Long default vs BigInt opt-in, ignoreUndefined, null results -> [])", async () => {
+  const bigVal = 9007199254740993n; // 2^53 + 1
+  let receivedQueryDoc = null;
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 12) {
+      await reader.readString();
+      const qBytes = await reader.readBytes();
+      receivedQueryDoc = BSON.deserialize(qBytes);
+      if (receivedQueryDoc.distinct === "empty") {
+        socket.write(encodeResp(STATUS_OK, "OK", BSON.serialize({ results: null })));
+      } else {
+        socket.write(
+          encodeResp(
+            STATUS_OK,
+            "OK",
+            BSON.serialize({
+              results: [{ _id: "1", small: 42n, big: bigVal }],
+            }),
+          ),
+        );
+      }
+      return true;
+    }
+    return false;
+  });
+
+  const defaultClient = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+  });
+
+  const bigIntClient = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+    bsonDeserializeOptions: { useBigInt64: true },
+  });
+
+  try {
+    await defaultClient.connect();
+    await bigIntClient.connect();
+
+    // ignoreUndefined omits undefined keys from serialized Query
+    const rowsDefault = await defaultClient.collectionQuery("orders", {
+      filter: undefined,
+      offset: undefined,
+      explain: false,
+    });
+    assert.equal("filter" in receivedQueryDoc, false);
+    assert.equal("offset" in receivedQueryDoc, false);
+    assert.equal(rowsDefault[0].small, 42);
+    assert.ok(rowsDefault[0].big instanceof Long);
+    assert.equal(rowsDefault[0].big.toString(), "9007199254740993");
+
+    // null results normalized to []
+    const emptyDistinct = await defaultClient.collectionQuery("orders", {
+      distinct: "empty",
+    });
+    assert.deepEqual(emptyDistinct, []);
+
+    // Opt-in useBigInt64: true returns native bigint
+    const rowsBigInt = await bigIntClient.collectionQuery("orders", {});
+    assert.equal(typeof rowsBigInt[0].big, "bigint");
+    assert.equal(rowsBigInt[0].big, bigVal);
+  } finally {
+    defaultClient.close();
+    bigIntClient.close();
+    await srv.close();
+  }
+});
+
+test("NODE-P1-05 & NODE-P1-06 & Session Invalidation: Timeouts, AbortSignal, invalid CA, close under load, and all admin opcodes", async () => {
+  const seenCmds = [];
+  let listHit = 0;
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    seenCmds.push(cmd);
+    if (cmd === 18) return handleAuth(socket, reader, "root", "rootpass");
+    if (cmd === 3) {
+      listHit++;
+      if (listHit === 1) {
+        socket.write(
+          encodeResp(STATUS_UNAUTHORIZED, "UNAUTHORIZED: Session invalidated."),
+        );
+        return false; // server closes immediately
+      }
+      if (listHit === 2) {
+        // Slow response to test AbortSignal / timeout
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      socket.write(encodeResp(STATUS_OK, "OK", BSON.serialize({ list: ["ok"] })));
+      return true;
+    }
+    if (cmd === 11) {
+      await reader.readString();
+      socket.write(
+        encodeResp(STATUS_OK, "OK", BSON.serialize({ results: [{ _id: "1" }] })),
+      );
+      return true;
+    }
+    if (cmd === 15) {
+      await reader.readString();
+      await reader.readBytes();
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK: 1 updated. 1 failed.",
+          BSON.serialize({ failed_keys: ["missing"] }),
+        ),
+      );
+      return true;
+    }
+    if (cmd === 19 || cmd === 22 || cmd === 24) {
+      await reader.readString();
+      if (cmd === 19) await reader.readString();
+      socket.write(encodeResp(STATUS_OK, "OK"));
+      return true;
+    }
+    if (cmd === 20 || cmd === 21) {
+      await reader.readString();
+      if (cmd === 20) await reader.readString();
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_OK, "OK"));
+      return true;
+    }
+    if (cmd === 23) {
+      socket.write(encodeResp(STATUS_OK, "OK: Saved as 'bk.db'"));
+      return true;
+    }
+    return false;
+  });
+
+  // Invalid PEM rejected fail-closed
+  const badCaClient = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "root",
+    password: "rootpass",
+    ca: "NOT-A-PEM",
+  });
+  await assert.rejects(() => badCaClient.connect(), LunaDBConnectionError);
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "root",
+    password: "rootpass",
+    ca: certs.cert,
+    poolSize: 2,
+  });
+
+  try {
+    await client.connect();
+
+    // 1. Session invalidation marks unauthenticated and discards dead socket
+    await assert.rejects(
+      () => client.collectionList(),
+      (err) => err instanceof LunaDBError && err.statusCode === STATUS_UNAUTHORIZED,
+    );
+    assert.equal(client.isAuthenticatedSession, false);
+
+    // 2. Timeout interrupts slow request cleanly
+    await assert.rejects(
+      () => client.collectionList({ timeoutMs: 50 }),
+      LunaDBTimeoutError,
+    );
+
+    // 3. AbortSignal aborts cleanly before wire
+    const ac = new AbortController();
+    ac.abort(new Error("user cancelled"));
+    await assert.rejects(
+      () => client.collectionList({ signal: ac.signal }),
+      (err) => err.message === "user cancelled",
+    );
+
+    // 4. All newly added commands + collectionItemUpdateMany with failedKeys
+    const items = await client.collectionItemList("orders");
+    assert.equal(items.length, 1);
+
+    const updMany = await client.collectionItemUpdateMany("orders", [
+      { _id: "1", patch: { a: 2 } },
+      { _id: "missing", patch: { a: 2 } },
+    ]);
+    assert.deepEqual(updMany.failedKeys, ["missing"]);
+
+    await client.userCreate("u1", "Pass123!", { orders: "read" });
+    await client.userUpdate("u1", { orders: "write" });
+    await client.changeUserPassword("u1", "Pass456!");
+    await client.userDelete("u1");
+    await client.backup();
+    await client.restore("bk.db");
+
+    for (const op of [11, 15, 19, 20, 21, 22, 23, 24]) {
+      assert.ok(seenCmds.includes(op), `Expected opcode ${op} on wire`);
+    }
+
+    // 5. close() rejects future operations cleanly
+    client.close();
+    assert.equal(client.isAuthenticatedSession, false);
+    await assert.rejects(() => client.collectionList(), LunaDBConnectionError);
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("Regression: Queued AbortSignal listener in pumpNext() does not leak after normal response", async () => {
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 25) {
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-sig")));
+      return true;
+    }
+    if (cmd === 7) {
+      await reader.readString();
+      const key = await reader.readString();
+      await reader.readBytes();
+      await new Promise((r) => setTimeout(r, 15));
+      socket.write(encodeResp(STATUS_OK, "OK", BSON.serialize({ _id: key })));
+      return true;
+    }
+    if (cmd === 26) {
+      socket.write(encodeResp(STATUS_OK, "OK: committed"));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+  });
+
+  try {
+    await client.connect();
+    const ac = new AbortController();
+    const tx = await client.begin({ signal: ac.signal });
+
+    // k2 and k3 wait in sendQueue while k1 is active, then transition via pumpNext().
+    const results = await Promise.all([
+      tx.collectionItemSet("col", { n: 1 }, "k1", { signal: ac.signal }),
+      tx.collectionItemSet("col", { n: 2 }, "k2", { signal: ac.signal }),
+      tx.collectionItemSet("col", { n: 3 }, "k3", { signal: ac.signal }),
+    ]);
+    assert.deepEqual(
+      results.map((r) => r.data._id),
+      ["k1", "k2", "k3"],
+    );
+
+    await tx.commit({ signal: ac.signal });
+    assert.equal(
+      getEventListeners(ac.signal, "abort").length,
+      0,
+      "All abort listeners (active and queued) must be cleaned up after completion",
+    );
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("Regression: client.close(), opts.timeoutMs, and opts.signal immediately abort slow TLS handshake and AUTH", async () => {
+  // 1. Raw TCP server that accepts sockets and stalls TLS handshake forever.
+  const sockets = new Set();
+  let tcpAcceptedResolve;
+  const tcpAccepted = new Promise((r) => {
+    tcpAcceptedResolve = r;
+  });
+  let peerClosedResolve;
+  const peerClosed = new Promise((r) => {
+    peerClosedResolve = r;
+  });
+
+  const tcpSrv = net.createServer((sock) => {
+    sockets.add(sock);
+    tcpAcceptedResolve();
+    sock.on("close", () => {
+      sockets.delete(sock);
+      peerClosedResolve();
+    });
+  });
+  await new Promise((r) => tcpSrv.listen(0, "127.0.0.1", r));
+  const tcpPort = tcpSrv.address().port;
+
+  // 2. Mock TLS server that stalls AUTH indefinitely.
+  let authArrivedResolve;
+  const authArrived = new Promise((r) => {
+    authArrivedResolve = r;
+  });
+  const authStallSrv = await startMockTLSServer(
+    certs,
+    async (socket, reader, cmd) => {
+      if (cmd === 18) {
+        await reader.readString();
+        await reader.readString();
+        authArrivedResolve();
+        await new Promise((r) => socket.once("close", r));
+        return false;
+      }
+      return false;
+    },
+  );
+
+  try {
+    // 1a. client.close() during stalled TLS handshake must abort promptly and destroy socket.
+    const c1 = new LunaDBClient({
+      host: "127.0.0.1",
+      port: tcpPort,
+      username: "admin",
+      password: "adminpass",
+      ca: certs.cert,
+      connectTimeoutMs: 10_000,
+    });
+    const t0 = Date.now();
+    const p1 = c1.connect();
+    await tcpAccepted;
+    c1.close();
+    await assert.rejects(
+      p1,
+      (err) => err instanceof LunaDBConnectionError && err.message.includes("closed"),
+    );
+    assert.ok(Date.now() - t0 < 500, "close() must abort stalled TLS handshake immediately");
+    await peerClosed;
+
+    // 1b. connect({ timeoutMs }) overrides longer connectTimeoutMs during dial.
+    const cTimeout = new LunaDBClient({
+      host: "127.0.0.1",
+      port: tcpPort,
+      username: "admin",
+      password: "adminpass",
+      ca: certs.cert,
+      connectTimeoutMs: 10_000,
+    });
+    const t1 = Date.now();
+    await assert.rejects(
+      () => cTimeout.connect({ timeoutMs: 80 }),
+      LunaDBTimeoutError,
+    );
+    assert.ok(Date.now() - t1 < 500, "connect({ timeoutMs }) must bound slow dial");
+    cTimeout.close();
+
+    // 1c. connect({ signal }) aborts slow dial and cleans up listener.
+    const ac = new AbortController();
+    const cSig = new LunaDBClient({
+      host: "127.0.0.1",
+      port: tcpPort,
+      username: "admin",
+      password: "adminpass",
+      ca: certs.cert,
+      connectTimeoutMs: 10_000,
+    });
+    setTimeout(() => ac.abort(new Error("dial cancelled")), 40);
+    await assert.rejects(
+      () => cSig.connect({ signal: ac.signal }),
+      (err) => err.message === "dial cancelled",
+    );
+    assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+    cSig.close();
+
+    // 2. client.close() during stalled AUTH must abort promptly.
+    const c2 = new LunaDBClient({
+      host: authStallSrv.host,
+      port: authStallSrv.port,
+      username: "admin",
+      password: "adminpass",
+      ca: certs.cert,
+      connectTimeoutMs: 10_000,
+    });
+    const t2 = Date.now();
+    const p2 = c2.connect();
+    await authArrived;
+    c2.close();
+    await assert.rejects(
+      p2,
+      (err) => err instanceof LunaDBConnectionError && err.message.includes("closed"),
+    );
+    assert.ok(Date.now() - t2 < 500, "close() must abort stalled AUTH immediately");
+  } finally {
+    for (const s of sockets) s.destroy();
+    await new Promise((r) => tcpSrv.close(r));
+    await authStallSrv.close();
+  }
+});
+
+test("Regression: Promise.all in Tx with Session invalidated rejects queued op2 without writing op2 to closing socket", async () => {
+  const receivedSetKeys = [];
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 25) {
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-inval")));
+      return true;
+    }
+    if (cmd === 7) {
+      await reader.readString();
+      const key = await reader.readString();
+      await reader.readBytes();
+      receivedSetKeys.push(key);
+      // Delay briefly so op2 is definitely queued in sendQueue before op1 replies.
+      await new Promise((r) => setTimeout(r, 25));
+      socket.write(
+        encodeResp(STATUS_UNAUTHORIZED, "UNAUTHORIZED: Session invalidated."),
+      );
+      return false; // Server closes socket immediately after Session invalidated.
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+  });
+
+  try {
+    await client.connect();
+    const tx = await client.begin();
+
+    const [r1, r2] = await Promise.allSettled([
+      tx.collectionItemSet("col", { v: 1 }, "op1"),
+      tx.collectionItemSet("col", { v: 2 }, "op2"),
+    ]);
+
+    assert.equal(r1.status, "rejected");
+    assert.ok(
+      r1.reason instanceof LunaDBError &&
+        r1.reason.statusCode === STATUS_UNAUTHORIZED,
+    );
+    assert.equal(r2.status, "rejected");
+    assert.ok(
+      r2.reason instanceof LunaDBError &&
+        r2.reason.statusCode === STATUS_UNAUTHORIZED,
+      `Expected op2 to reject with LunaDBError UNAUTHORIZED, got ${r2.reason}`,
+    );
+    assert.deepEqual(
+      receivedSetKeys,
+      ["op1"],
+      "op2 must NOT be written onto a socket the server is closing",
+    );
+    assert.equal(client.isAuthenticatedSession, false);
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("Regression: LunaDBClient validation errors return rejected Promises instead of synchronous throws", async () => {
+  const client = new LunaDBClient({
+    host: "127.0.0.1",
+    port: 5876,
+    username: "admin",
+    password: "adminpass",
+  });
+
+  try {
+    // None of these invocations may throw synchronously; each must return a rejected Promise.
+    const pKeys = client.collectionItemDeleteMany(
+      "col",
+      new Array(MAX_DELETE_KEYS_COUNT + 1).fill("k"),
+    );
+    assert.ok(pKeys instanceof Promise);
+    await assert.rejects(pKeys, LunaDBProtocolError);
+
+    const pUserLong = client.userCreate("u".repeat(1025), "validpass", {
+      orders: "read",
+    });
+    assert.ok(pUserLong instanceof Promise);
+    await assert.rejects(pUserLong, LunaDBProtocolError);
+
+    const pPassLong = client.changeUserPassword("bob", "p".repeat(73));
+    assert.ok(pPassLong instanceof Promise);
+    await assert.rejects(pPassLong, LunaDBProtocolError);
+
+    const pTargetLong = client.changeUserPassword("t".repeat(1025), "validpass");
+    assert.ok(pTargetLong instanceof Promise);
+    await assert.rejects(pTargetLong, LunaDBProtocolError);
+
+    const pColOversized = client.collectionCreate("c".repeat(33 * 1024 * 1024));
+    assert.ok(pColOversized instanceof Promise);
+    await assert.rejects(pColOversized, LunaDBProtocolError);
+  } finally {
+    client.close();
+  }
+});
