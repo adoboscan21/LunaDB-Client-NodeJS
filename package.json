@@ -1,7 +1,7 @@
 {
   "name": "lunadb-client",
-  "version": "0.0.12",
-  "description": "Official Node.js client library for LunaDB - A high-performance, disk-first document and key-value database.",
+  "version": "2.0.0",
+  "description": "Official Node.js and Edge HTTP/2 client library for LunaDB v2.0 - Pebble LSM + MVCC Snapshot Isolation document database.",
   "main": "./lunadb-client.js",
   "types": "./lunadb-client.d.ts",
   "type": "module",
@@ -9,6 +9,10 @@
     ".": {
       "types": "./lunadb-client.d.ts",
       "import": "./lunadb-client.js"
+    },
+    "./http": {
+      "types": "./http-client.d.ts",
+      "import": "./http-client.js"
     }
   },
   "engines": {
@@ -32,9 +36,12 @@
     "client",
     "driver",
     "nodejs",
+    "edge",
+    "cloudflare-workers",
     "tls",
     "bson",
-    "nosql"
+    "nosql",
+    "mvcc"
   ],
   "author": "Adonay Boscán <adoboscan21@gmail.com>",
   "license": "MIT",
@@ -45,6 +52,8 @@
   "files": [
     "lunadb-client.js",
     "lunadb-client.d.ts",
+    "http-client.js",
+    "http-client.d.ts",
     "README.md",
     "LICENSE"
   ],

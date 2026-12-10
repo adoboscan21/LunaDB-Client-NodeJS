@@ -18,10 +18,13 @@ import {
   STATUS_OK,
   STATUS_NOT_FOUND,
   STATUS_ERROR,
+  STATUS_BAD_COMMAND,
   STATUS_UNAUTHORIZED,
+  ERR_MVCC_CONFLICT,
   MAX_BYTES_LEN,
   MAX_DELETE_KEYS_COUNT,
 } from "../lunadb-client.js";
+import { LunaDBHttpClient, LunaDBHttpError } from "../http-client.js";
 
 function generateSelfSignedCert() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lunadb-node-test-"));
@@ -151,6 +154,26 @@ async function startMockTLSServer(certBundle, onCommand) {
         try {
           while (!socket.destroyed) {
             const cmd = await reader.readByte();
+            // Handle Protocol v2 CmdHello (28) cleanly unless the test explicitly overrides it.
+            if (cmd === 28 && !onCommand._rawHello) {
+              await reader.readBytes();
+              socket.write(
+                encodeResp(
+                  STATUS_OK,
+                  "OK: LunaDB v2.0.0 ready",
+                  Buffer.from(
+                    BSON.serialize({
+                      protocol_version: 2,
+                      server_version: "2.0.0",
+                      role: "primary",
+                      cluster_id: "mock-cluster",
+                      capabilities: ["structured_errors", "index_v2", "schema", "tx_options", "auth_token", "cursor"],
+                    }),
+                  ),
+                ),
+              );
+              continue;
+            }
             const keepOpen = await onCommand(socket, reader, cmd);
             if (keepOpen === false) {
               socket.end();
@@ -1045,4 +1068,150 @@ test("Regression: LunaDBClient validation errors return rejected Promises instea
   } finally {
     client.close();
   }
+});
+
+test("Protocol v2: CmdHello negotiation, structured errors, runInTx MVCC retry, and legacy v1 fallback", async () => {
+  const certBundle = generateSelfSignedCert();
+  let commitAttempts = 0;
+
+  const srv = await startMockTLSServer(certBundle, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 25) {
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-1")));
+      return true;
+    }
+    if (cmd === 26) {
+      commitAttempts++;
+      if (commitAttempts < 3) {
+        socket.write(
+          encodeResp(
+            STATUS_ERROR,
+            "ERROR: mvcc write-write conflict",
+            Buffer.from(
+              BSON.serialize({
+                code: ERR_MVCC_CONFLICT,
+                message: "mvcc write-write conflict",
+                retryable: true,
+              }),
+            ),
+          ),
+        );
+        return true;
+      }
+      socket.write(encodeResp(STATUS_OK, "OK: committed"));
+      return true;
+    }
+    if (cmd === 27) {
+      socket.write(encodeResp(STATUS_OK, "OK: rolled back"));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certBundle.cert,
+    poolSize: 2,
+  });
+
+  try {
+    await client.connect();
+    assert.equal(client.serverInfo?.protocol_version, 2);
+    assert.equal(client.serverInfo?.server_version, "2.0.0");
+
+    const val = await client.runInTx(async () => "committed-on-3rd", {
+      maxRetries: 5,
+      baseBackoffMs: 2,
+    });
+    assert.equal(val, "committed-on-3rd");
+    assert.equal(commitAttempts, 3);
+  } finally {
+    client.close();
+    await srv.close();
+    certBundle.cleanup();
+  }
+});
+
+test("Protocol v2: transparent v1 fallback when legacy server rejects CmdHello with STATUS_BAD_COMMAND", async () => {
+  const certBundle = generateSelfSignedCert();
+  const handler = async (socket, reader, cmd) => {
+    if (cmd === 28) {
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_BAD_COMMAND, "BAD COMMAND: Unknown command type 28"));
+      return false;
+    }
+    if (cmd === 18) return handleAuth(socket, reader);
+    return false;
+  };
+  handler._rawHello = true;
+
+  const srv = await startMockTLSServer(certBundle, handler);
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certBundle.cert,
+    poolSize: 1,
+  });
+
+  try {
+    await client.connect();
+    assert.equal(client.isAuthenticatedSession, true);
+    assert.equal(client.serverInfo, null);
+  } finally {
+    client.close();
+    await srv.close();
+    certBundle.cleanup();
+  }
+});
+
+test("Edge HTTP/2 sub-export (lunadb-client/http): pure fetch client with zero node:* imports", async () => {
+  const src = fs.readFileSync(new URL("../http-client.ts", import.meta.url), "utf8");
+  assert.ok(!/from\s+["']node:/.test(src), "http-client.ts must not import any node:* built-ins");
+
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    calls.push({ url, method: init.method, headers: init.headers, body: init.body });
+    if (url.endsWith("/v1/auth/token")) {
+      return new Response(
+        JSON.stringify({ ok: true, token: "v2.mock.sig", username: "admin", expires_at: "2099-01-01T00:00:00Z" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/v1/query")) {
+      return new Response(
+        JSON.stringify({ ok: true, results: [{ _id: "1", v: 42 }], next_cursor: "cur-2" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({ ok: false, code: "ERR_UNIQUE_VIOLATION", error: "duplicate", retryable: false }),
+      { status: 409, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  const httpClient = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443/",
+    username: "admin",
+    password: "secret",
+    fetch: mockFetch,
+  });
+
+  const tok = await httpClient.authenticate(120);
+  assert.equal(tok.token, "v2.mock.sig");
+  assert.equal(httpClient.token, "v2.mock.sig");
+
+  const page = await httpClient.collectionQueryPage("items", { limit: 1 });
+  assert.equal(page.results.length, 1);
+  assert.equal(page.nextCursor, "cur-2");
+  assert.equal(calls[1].headers.Authorization, "Bearer v2.mock.sig");
+
+  await assert.rejects(
+    () => httpClient.collectionItemSet("items", { email: "dup@test" }, "k1"),
+    (err) => err instanceof LunaDBHttpError && err.httpStatus === 409 && err.code === "ERR_UNIQUE_VIOLATION",
+  );
 });

@@ -8,7 +8,11 @@ import {
   LunaDBError,
   Long,
   STATUS_NOT_FOUND,
+  ERR_UNIQUE_VIOLATION,
+  ERR_SCHEMA_VIOLATION,
+  ERR_READ_ONLY_TX,
 } from "../lunadb-client.js";
+import { LunaDBHttpClient, LunaDBHttpError } from "../http-client.js";
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 
@@ -384,17 +388,202 @@ async function main() {
           await rootClient.userDelete(tmpUser);
 
           const bk = await rootClient.backup();
-          const match = bk.message.match(/'([^']+\.db)'/);
-          assert.ok(match, `Expected backup filename in message: ${bk.message}`);
+          const match = bk.message.match(/'([^']+\.tar\.zst)'/);
+          assert.ok(match, `Expected .tar.zst backup filename in message: ${bk.message}`);
           await rootClient.restore(match[1]);
+          await rootClient.compact(testCol);
         } finally {
           rootClient.close();
         }
       });
     }
 
-    // PHASE 10: Cleanup
-    await runTest("22. Delete Collections (Drop)", async () => {
+    // PHASE 9B: Protocol v2 Features (ServerInfo, IndexCreateEx, Schema, Analyze, Cursor, MVCC RunInTx, Fast-Auth Token)
+    await runTest("21b. Protocol v2: Indexes, Schema, Analyze, Cursor, MVCC runInTx & Token Auth", async () => {
+      assert.strictEqual(client.serverInfo?.protocol_version, 2);
+      assert.strictEqual(client.serverInfo?.server_version, "2.0.0");
+
+      const v2Col = `v2_node_${runId}`;
+      await client.collectionCreate(v2Col);
+      try {
+        await client.collectionIndexCreateEx(v2Col, {
+          name: "idx_email_uniq",
+          fields: [{ field: "email", direction: "asc" }],
+          unique: true,
+        });
+        await client.collectionIndexCreateEx(v2Col, {
+          name: "idx_org_score",
+          fields: [
+            { field: "org", direction: "asc" },
+            { field: "score", direction: "desc" },
+          ],
+          include: ["email"],
+        });
+        await client.collectionSchemaSet(v2Col, {
+          mode: "strict",
+          required: ["org", "score"],
+          properties: {
+            org: { type: "string" },
+            score: { type: "number", min: 0 },
+          },
+        });
+        const gotSchema = await client.collectionSchemaGet(v2Col);
+        assert.strictEqual(gotSchema?.mode, "strict");
+
+        await assert.rejects(
+          () => client.collectionItemSet(v2Col, { org: "acme", score: -5 }, "bad-schema"),
+          (err) => err instanceof LunaDBError && err.code === ERR_SCHEMA_VIOLATION,
+        );
+
+        for (let i = 1; i <= 12; i++) {
+          await client.collectionItemSet(
+            v2Col,
+            { org: "acme", email: `u${i}@node.test`, score: i * 10 },
+            `u-${String(i).padStart(2, "0")}`,
+          );
+        }
+        await assert.rejects(
+          () => client.collectionItemSet(v2Col, { org: "acme", email: "u1@node.test", score: 1 }, "dup"),
+          (err) => err instanceof LunaDBError && err.code === ERR_UNIQUE_VIOLATION,
+        );
+
+        const an = await client.collectionAnalyze(v2Col);
+        assert.ok(an.analyzedIndexes >= 2);
+
+        let cursor = undefined;
+        let seen = 0;
+        while (true) {
+          const page = await client.collectionQueryPage(v2Col, {
+            filter: { field: "org", op: "=", value: "acme" },
+            order_by: [{ field: "score", direction: "desc" }],
+            projection: ["_id", "score", "email"],
+            limit: 5,
+            after_cursor: cursor,
+          });
+          seen += page.results.length;
+          if (!page.nextCursor) break;
+          cursor = page.nextCursor;
+        }
+        assert.strictEqual(seen, 12);
+
+        // MVCC concurrent runInTx auto-retry on conflict
+        await client.collectionItemSet(v2Col, { org: "sys", score: 0 }, "cnt");
+        await Promise.all(
+          Array.from({ length: 6 }, () =>
+            client.runInTx(
+              async (tx) => {
+                const cur = await tx.collectionItemGet(v2Col, "cnt");
+                await tx.collectionItemUpdate(v2Col, "cnt", {
+                  score: cur.value.score + 1,
+                });
+              },
+              { maxRetries: 15, baseBackoffMs: 5 },
+            ),
+          ),
+        );
+        const finalCnt = await client.collectionItemGet(v2Col, "cnt");
+        assert.strictEqual(finalCnt.value.score, 6);
+
+        // Read-only Tx rejects writes
+        const roTx = await client.begin({ readOnly: true });
+        await assert.rejects(
+          () => roTx.collectionItemSet(v2Col, { org: "x", score: 1 }, "ro-1"),
+          (err) => err instanceof LunaDBError && err.code === ERR_READ_ONLY_TX,
+        );
+        await roTx.rollback();
+
+        // Fast-Auth Token
+        const tok = await client.issueAuthToken(300);
+        assert.ok(tok.token.startsWith("v2."));
+        const tokClient = new LunaDBClient({
+          host,
+          port,
+          token: tok.token,
+          serverCertPath: certPath,
+          rejectUnauthorized,
+          poolSize: 1,
+        });
+        try {
+          await tokClient.connect();
+          const cols = await tokClient.collectionList();
+          assert.ok(cols.includes(v2Col));
+        } finally {
+          tokClient.close();
+        }
+      } finally {
+        await client.collectionDelete(v2Col);
+      }
+    });
+
+    // PHASE 10: Standalone HTTP/2 Edge API (lunadb-client/http -> cmd/api) when LUNADB_HTTP_URL is provided
+    const httpUrl = process.env.LUNADB_HTTP_URL || "";
+    if (httpUrl) {
+      await runTest("22. Edge HTTP/2 Client (lunadb-client/http -> cmd/api)", async () => {
+        const edgeCol = `edge_it_${runId}`;
+        const httpClient = new LunaDBHttpClient({
+          baseUrl: httpUrl,
+          username: user,
+          password: pass,
+        });
+        const health = await httpClient.health();
+        assert.strictEqual(health.status, "ok");
+
+        const tok = await httpClient.authenticate(300);
+        assert.ok(tok.token.startsWith("v2."));
+
+        await httpClient.collectionCreate(edgeCol);
+        try {
+          await httpClient.collectionIndexCreateEx(edgeCol, {
+            name: "idx_edge_email",
+            fields: [{ field: "email", direction: "asc" }],
+            unique: true,
+          });
+          await httpClient.collectionSchemaSet(edgeCol, {
+            mode: "strict",
+            required: ["email", "rank"],
+            properties: {
+              email: { type: "string" },
+              rank: { type: "number", min: 1 },
+            },
+          });
+          const saved = await httpClient.collectionItemSet(
+            edgeCol,
+            { email: "edge1@test.io", rank: 10 },
+            "e1",
+          );
+          assert.strictEqual(saved._id, "e1");
+
+          const got = await httpClient.collectionItemGet(edgeCol, "e1");
+          assert.strictEqual(got.found, true);
+          assert.strictEqual(got.value.email, "edge1@test.io");
+
+          await assert.rejects(
+            () => httpClient.collectionItemSet(edgeCol, { email: "edge1@test.io", rank: 20 }, "e2"),
+            (err) => err instanceof LunaDBHttpError && err.code === ERR_UNIQUE_VIOLATION,
+          );
+
+          const updated = await httpClient.collectionItemUpdate(edgeCol, "e1", { rank: 25 });
+          assert.strictEqual(updated.rank, 25);
+
+          const page = await httpClient.collectionQueryPage(edgeCol, {
+            filter: { field: "rank", op: ">=", value: 20 },
+          });
+          assert.strictEqual(page.results.length, 1);
+
+          const an = await httpClient.collectionAnalyze(edgeCol);
+          assert.ok(an.analyzed_indexes >= 1);
+
+          await httpClient.collectionItemDelete(edgeCol, "e1");
+          const miss = await httpClient.collectionItemGet(edgeCol, "e1");
+          assert.strictEqual(miss.found, false);
+        } finally {
+          await httpClient.collectionDelete(edgeCol);
+        }
+      });
+    }
+
+    // PHASE 11: Cleanup
+    await runTest("23. Delete Collections (Drop)", async () => {
       await client.collectionDelete(testCol);
       await client.collectionDelete(joinCol);
       const list = await client.collectionList();

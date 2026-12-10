@@ -11,5 +11,5 @@
     "strict": true,
     "skipLibCheck": true
   },
-  "include": ["lunadb-client.ts"]
+  "include": ["lunadb-client.ts", "http-client.ts"]
 }

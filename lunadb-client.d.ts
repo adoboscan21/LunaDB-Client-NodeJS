@@ -9,19 +9,38 @@ export declare const STATUS_ERROR = 3;
 export declare const STATUS_BAD_COMMAND = 4;
 export declare const STATUS_UNAUTHORIZED = 5;
 export declare const STATUS_BAD_REQUEST = 6;
+export declare const ERR_MVCC_CONFLICT = "ERR_MVCC_CONFLICT";
+export declare const ERR_UNIQUE_VIOLATION = "ERR_UNIQUE_VIOLATION";
+export declare const ERR_SCHEMA_VIOLATION = "ERR_SCHEMA_VIOLATION";
+export declare const ERR_TIMEOUT = "ERR_TIMEOUT";
+export declare const ERR_RESOURCE_EXHAUSTED = "ERR_RESOURCE_EXHAUSTED";
+export declare const ERR_READ_ONLY_REPLICA = "ERR_READ_ONLY_REPLICA";
+export declare const ERR_DISK_FULL = "ERR_DISK_FULL";
+export declare const ERR_KEY_EXISTS = "ERR_KEY_EXISTS";
+export declare const ERR_READ_ONLY_TX = "ERR_READ_ONLY_TX";
+export declare const ERR_AUTH_INVALID = "ERR_AUTH_INVALID";
 export declare const MAX_AUTH_FIELD_LEN = 1024;
+export declare const MAX_TOKEN_FIELD_LEN = 4096;
+export declare const MAX_HELLO_PAYLOAD_LEN: number;
 export declare const MAX_BCRYPT_PASSWORD_BYTES = 72;
 export declare const MAX_STRING_LEN: number;
 export declare const MAX_BYTES_LEN: number;
 export declare const MAX_DELETE_KEYS_COUNT = 100000;
 export declare const MAX_TOTAL_PAYLOAD_LEN: number;
 export declare function getStatusString(status: number): string;
-/** Logical error returned by the LunaDB server (status != OK). */
+/** Logical error returned by the LunaDB server (status != OK), enriched with v2 structured error metadata when available. */
 export declare class LunaDBError extends Error {
     readonly statusCode: number;
     readonly status: string;
     readonly serverMessage: string;
-    constructor(statusCode: number, message: string);
+    readonly code?: string;
+    readonly retryable: boolean;
+    readonly details?: Record<string, any>;
+    constructor(statusCode: number, message: string, structured?: {
+        code?: string;
+        retryable?: boolean;
+        details?: Record<string, any>;
+    });
 }
 /** Network, socket, TLS, or closed-client/transaction transport error. */
 export declare class LunaDBConnectionError extends Error {
@@ -82,6 +101,69 @@ export interface Query {
     projection?: string[];
     lookups?: LookupClause[];
     explain?: boolean;
+    after_cursor?: string;
+    max_time_ms?: number;
+    allow_disk_use?: boolean;
+}
+export interface QueryPageResult<T = any> {
+    results: T;
+    nextCursor: string | null;
+}
+export interface ServerInfo {
+    protocol_version: number;
+    server_version: string;
+    role: string;
+    cluster_id: string;
+    capabilities: string[];
+}
+export interface IndexFieldSpec {
+    field: string;
+    direction?: "asc" | "desc";
+}
+export interface IndexSpec {
+    id?: number;
+    name?: string;
+    fields: IndexFieldSpec[];
+    unique?: boolean;
+    unique_nulls_distinct?: boolean;
+    partial_filter?: Record<string, any>;
+    ttl_seconds?: number;
+    include?: string[];
+    multikey?: boolean;
+    has_ci?: boolean;
+    state?: string;
+}
+export interface PropertySchema {
+    type?: string;
+    min?: number;
+    max?: number;
+    enum?: any[];
+}
+export interface CollectionSchema {
+    mode?: "strict" | "warn";
+    required?: string[];
+    properties?: Record<string, PropertySchema>;
+    additional_properties?: boolean;
+}
+export interface TxOptions {
+    readOnly?: boolean;
+    txTimeoutMs?: number;
+    maxWriteBytes?: number;
+}
+export type BeginOptions = OperationOptions & TxOptions;
+export interface RunInTxOptions extends BeginOptions {
+    maxRetries?: number;
+    baseBackoffMs?: number;
+}
+export interface TokenResult {
+    token: string;
+    username: string;
+    expiresAt: Date;
+}
+export interface AnalyzeResult {
+    collection: string;
+    analyzedIndexes: number;
+    estimatedDocCount: number;
 }
 export type PermissionsMap = Record<string, "read" | "write">;
 export interface OperationOptions {
@@ -93,6 +175,10 @@ export interface LunaDBClientOptions {
     port: number;
     username?: string;
     password?: string;
+    /** Optional Fast-Auth HMAC-SHA256 session token (uses CmdAuthToken instead of username/password). */
+    token?: string;
+    /** Optional opt-out from automatic Protocol v2 CmdHello negotiation. */
+    disableHello?: boolean;
     serverCertPath?: string | null;
     ca?: string | Buffer | Array<string | Buffer>;
     servername?: string;
@@ -108,12 +194,16 @@ declare class LunaDBConnection {
     socket: tls.TLSSocket | null;
     isClosed: boolean;
     authenticatedUser: string | null;
+    negotiatedServerInfo: ServerInfo | null;
     private readonly rx;
     private activeRequest;
     private readonly sendQueue;
     private onCloseCallback;
     private connectAbort;
-    connect(tlsOptions: tls.ConnectionOptions, username: string, password: string, connectTimeoutMs: number, onClosed: () => void, opts?: OperationOptions): Promise<void>;
+    connect(tlsOptions: tls.ConnectionOptions, username: string, password: string, connectTimeoutMs: number, onClosed: () => void, opts?: OperationOptions, v2Opts?: {
+        token?: string;
+        sendHello?: boolean;
+    }): Promise<void>;
     private handleClosed;
     private clearRequestHooks;
     private failAllPending;
@@ -156,6 +246,8 @@ export declare class LunaDBClient {
     private readonly port;
     private readonly username;
     private password;
+    private token;
+    private readonly disableHello;
     private readonly serverCertPath;
     private readonly inlineCA?;
     private readonly servername?;
@@ -170,6 +262,8 @@ export declare class LunaDBClient {
     private closed;
     private authenticated;
     private authedUser;
+    private serverV1Fallback;
+    private negotiatedServerInfo;
     private readonly allConnections;
     private readonly inFlightDials;
     private readonly idlePool;
@@ -181,6 +275,7 @@ export declare class LunaDBClient {
     constructor(host: string, port: number, username?: string, password?: string, serverCertPath?: string | null, rejectUnauthorized?: boolean, poolSize?: number);
     get isAuthenticatedSession(): boolean;
     get authenticatedUser(): string | null;
+    get serverInfo(): ServerInfo | null;
     markUnauthenticated(): void;
     /** @internal */
     serializeBSON(doc: Record<string, any>): Uint8Array;
@@ -202,7 +297,12 @@ export declare class LunaDBClient {
     /** @internal Closes and removes a broken connection from the pool and wakes waiters. */
     discardConnection(conn: LunaDBConnection): void;
     private execute;
-    begin(opts?: OperationOptions): Promise<Tx>;
+    begin(opts?: BeginOptions): Promise<Tx>;
+    /**
+     * Runs `fn` inside an MVCC Snapshot Isolation transaction with automatic commit, rollback on error,
+     * and exponential jittered retry on `ERR_MVCC_CONFLICT`.
+     */
+    runInTx<T>(fn: (tx: Tx) => Promise<T>, opts?: RunInTxOptions): Promise<T>;
     collectionCreate(col: string, opts?: OperationOptions): Promise<MutationResult>;
     collectionDelete(col: string, opts?: OperationOptions): Promise<MutationResult>;
     collectionList(opts?: OperationOptions): Promise<string[]>;
@@ -222,6 +322,8 @@ export declare class LunaDBClient {
     /** Streams all documents in a collection (root only). */
     collectionItemList<T = any>(col: string, opts?: OperationOptions): Promise<T[]>;
     collectionQuery<T = any>(col: string, query: Query, opts?: OperationOptions): Promise<T>;
+    /** Executes a query and returns both decoded results and optional keyset pagination nextCursor. */
+    collectionQueryPage<T = any>(col: string, query: Query, opts?: OperationOptions): Promise<QueryPageResult<T>>;
     collectionUpdateWhere<T = any>(col: string, query: Query, patch: Partial<T> | Record<string, any>, opts?: OperationOptions): Promise<MutationResult>;
     collectionDeleteWhere(col: string, query: Query, opts?: OperationOptions): Promise<MutationResult>;
     /** Rotates targetUsername's password (root only). */
@@ -232,9 +334,21 @@ export declare class LunaDBClient {
     userUpdate(username: string, permissions: PermissionsMap, opts?: OperationOptions): Promise<MutationResult>;
     /** Deletes a non-root user and immediately invalidates their active sessions. */
     userDelete(username: string, opts?: OperationOptions): Promise<MutationResult>;
-    /** Triggers an atomic cross-shard hot backup on the server (root only). */
+    /** Triggers an online non-blocking .tar.zst hot backup on the server (root only). */
     backup(opts?: OperationOptions): Promise<MutationResult>;
     /** Restores the server from a backup filename inside backups/ (root only). */
     restore(backupName: string, opts?: OperationOptions): Promise<MutationResult>;
+    /** Creates an advanced v2 index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL). */
+    collectionIndexCreateEx(col: string, spec: IndexSpec, opts?: OperationOptions): Promise<MutationResult<IndexSpec>>;
+    /** Sets or clears (pass null) optional BSON schema validation on a collection. */
+    collectionSchemaSet(col: string, schema: CollectionSchema | null, opts?: OperationOptions): Promise<MutationResult>;
+    /** Retrieves the configured BSON schema for a collection, or null if none is set. */
+    collectionSchemaGet(col: string, opts?: OperationOptions): Promise<CollectionSchema | null>;
+    /** Computes and persists optimizer statistics (_stats) for a collection. */
+    collectionAnalyze(col: string, opts?: OperationOptions): Promise<AnalyzeResult>;
+    /** Triggers Pebble LSM compaction on a collection or the full DB when omitted (root only). */
+    compact(col?: string, opts?: OperationOptions): Promise<MutationResult>;
+    /** Issues a signed HMAC-SHA256 session token bound to the current user and auth generation. */
+    issueAuthToken(ttlSeconds?: number, opts?: OperationOptions): Promise<TokenResult>;
 }
 export default LunaDBClient;

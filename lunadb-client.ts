@@ -50,6 +50,17 @@ const CMD_BEGIN = 25;
 const CMD_COMMIT = 26;
 const CMD_ROLLBACK = 27;
 
+// --- Protocol v2 Additive Opcodes (28..36) ---
+const CMD_HELLO = 28;
+const CMD_INDEX_CREATE_EX = 29;
+const CMD_COLLECTION_SCHEMA_SET = 30;
+const CMD_COLLECTION_SCHEMA_GET = 31;
+const CMD_BEGIN_EX = 32;
+const CMD_AUTH_TOKEN = 33;
+const CMD_TOKEN_ISSUE = 34;
+const CMD_ANALYZE = 35;
+const CMD_COMPACT = 36;
+
 // --- Server ResponseStatus Codes (1..6) ---
 export const STATUS_OK = 1;
 export const STATUS_NOT_FOUND = 2;
@@ -58,8 +69,22 @@ export const STATUS_BAD_COMMAND = 4;
 export const STATUS_UNAUTHORIZED = 5;
 export const STATUS_BAD_REQUEST = 6;
 
+// --- Protocol v2 Structured Error Codes ---
+export const ERR_MVCC_CONFLICT = "ERR_MVCC_CONFLICT";
+export const ERR_UNIQUE_VIOLATION = "ERR_UNIQUE_VIOLATION";
+export const ERR_SCHEMA_VIOLATION = "ERR_SCHEMA_VIOLATION";
+export const ERR_TIMEOUT = "ERR_TIMEOUT";
+export const ERR_RESOURCE_EXHAUSTED = "ERR_RESOURCE_EXHAUSTED";
+export const ERR_READ_ONLY_REPLICA = "ERR_READ_ONLY_REPLICA";
+export const ERR_DISK_FULL = "ERR_DISK_FULL";
+export const ERR_KEY_EXISTS = "ERR_KEY_EXISTS";
+export const ERR_READ_ONLY_TX = "ERR_READ_ONLY_TX";
+export const ERR_AUTH_INVALID = "ERR_AUTH_INVALID";
+
 // --- Protocol Safety Limits matching LunaDB internal/protocol/protocol.go ---
 export const MAX_AUTH_FIELD_LEN = 1024;
+export const MAX_TOKEN_FIELD_LEN = 4096;
+export const MAX_HELLO_PAYLOAD_LEN = 64 * 1024;
 export const MAX_BCRYPT_PASSWORD_BYTES = 72;
 export const MAX_STRING_LEN = 32 * 1024 * 1024; // 32 MB
 export const MAX_BYTES_LEN = 64 * 1024 * 1024; // 64 MB
@@ -106,20 +131,56 @@ function serverWillCloseConnection(status: number, message: string): boolean {
 
 // --- Typed Errors ---
 
-/** Logical error returned by the LunaDB server (status != OK). */
+/** Logical error returned by the LunaDB server (status != OK), enriched with v2 structured error metadata when available. */
 export class LunaDBError extends Error {
   public readonly statusCode: number;
   public readonly status: string;
   public readonly serverMessage: string;
+  public readonly code?: string;
+  public readonly retryable: boolean;
+  public readonly details?: Record<string, any>;
 
-  constructor(statusCode: number, message: string) {
+  constructor(
+    statusCode: number,
+    message: string,
+    structured?: { code?: string; retryable?: boolean; details?: Record<string, any> },
+  ) {
     const status = getStatusString(statusCode);
-    super(`${status}: ${message}`);
+    const prefix = structured?.code ? `${status} [${structured.code}]` : status;
+    super(`${prefix}: ${message}`);
     this.name = "LunaDBError";
     this.statusCode = statusCode;
     this.status = status;
     this.serverMessage = message;
+    this.code = structured?.code;
+    this.retryable = Boolean(structured?.retryable);
+    this.details = structured?.details;
   }
+}
+
+function parseServerError(
+  statusCode: number,
+  message: string,
+  data?: Buffer,
+): LunaDBError {
+  if (data && data.length > 0) {
+    try {
+      const parsed = BSON.deserialize(data) as Record<string, any>;
+      if (typeof parsed.code === "string" && parsed.code.length > 0) {
+        return new LunaDBError(statusCode, message, {
+          code: parsed.code,
+          retryable: Boolean(parsed.retryable),
+          details:
+            parsed.details && typeof parsed.details === "object"
+              ? parsed.details
+              : undefined,
+        });
+      }
+    } catch {
+      // Non-structured raw payload on legacy/custom errors; fall through cleanly.
+    }
+  }
+  return new LunaDBError(statusCode, message);
 }
 
 /** Network, socket, TLS, or closed-client/transaction transport error. */
@@ -201,6 +262,80 @@ export interface Query {
   projection?: string[];
   lookups?: LookupClause[];
   explain?: boolean;
+  after_cursor?: string;
+  max_time_ms?: number;
+  allow_disk_use?: boolean;
+}
+
+export interface QueryPageResult<T = any> {
+  results: T;
+  nextCursor: string | null;
+}
+
+export interface ServerInfo {
+  protocol_version: number;
+  server_version: string;
+  role: string;
+  cluster_id: string;
+  capabilities: string[];
+}
+
+export interface IndexFieldSpec {
+  field: string;
+  direction?: "asc" | "desc";
+}
+
+export interface IndexSpec {
+  id?: number;
+  name?: string;
+  fields: IndexFieldSpec[];
+  unique?: boolean;
+  unique_nulls_distinct?: boolean;
+  partial_filter?: Record<string, any>;
+  ttl_seconds?: number;
+  include?: string[];
+  multikey?: boolean;
+  has_ci?: boolean;
+  state?: string;
+}
+
+export interface PropertySchema {
+  type?: string;
+  min?: number;
+  max?: number;
+  enum?: any[];
+}
+
+export interface CollectionSchema {
+  mode?: "strict" | "warn";
+  required?: string[];
+  properties?: Record<string, PropertySchema>;
+  additional_properties?: boolean;
+}
+
+export interface TxOptions {
+  readOnly?: boolean;
+  txTimeoutMs?: number;
+  maxWriteBytes?: number;
+}
+
+export type BeginOptions = OperationOptions & TxOptions;
+
+export interface RunInTxOptions extends BeginOptions {
+  maxRetries?: number;
+  baseBackoffMs?: number;
+}
+
+export interface TokenResult {
+  token: string;
+  username: string;
+  expiresAt: Date;
+}
+
+export interface AnalyzeResult {
+  collection: string;
+  analyzedIndexes: number;
+  estimatedDocCount: number;
 }
 
 export type PermissionsMap = Record<string, "read" | "write">;
@@ -215,6 +350,10 @@ export interface LunaDBClientOptions {
   port: number;
   username?: string;
   password?: string;
+  /** Optional Fast-Auth HMAC-SHA256 session token (uses CmdAuthToken instead of username/password). */
+  token?: string;
+  /** Optional opt-out from automatic Protocol v2 CmdHello negotiation. */
+  disableHello?: boolean;
   serverCertPath?: string | null;
   ca?: string | Buffer | Array<string | Buffer>;
   servername?: string;
@@ -571,10 +710,18 @@ interface PendingRequest {
   onAbort: (() => void) | null;
 }
 
+class LegacyV1FallbackError extends Error {
+  constructor() {
+    super("server does not support Protocol v2 HELLO");
+    this.name = "LegacyV1FallbackError";
+  }
+}
+
 class LunaDBConnection {
   public socket: tls.TLSSocket | null = null;
   public isClosed = false;
   public authenticatedUser: string | null = null;
+  public negotiatedServerInfo: ServerInfo | null = null;
 
   private readonly rx = new ChunkedBuffer();
   private activeRequest: PendingRequest | null = null;
@@ -589,6 +736,7 @@ class LunaDBConnection {
     connectTimeoutMs: number,
     onClosed: () => void,
     opts?: OperationOptions,
+    v2Opts?: { token?: string; sendHello?: boolean },
   ): Promise<void> {
     this.onCloseCallback = onClosed;
 
@@ -609,6 +757,7 @@ class LunaDBConnection {
 
     return new Promise<void>((resolve, reject) => {
       let settled = false;
+      let awaitingHello = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
       let onAbort: (() => void) | null = null;
 
@@ -627,6 +776,13 @@ class LunaDBConnection {
       const finishReject = (err: Error) => {
         if (settled) return;
         settled = true;
+        if (
+          awaitingHello &&
+          (err instanceof LunaDBConnectionError ||
+            (err instanceof LunaDBError && err.statusCode === STATUS_BAD_COMMAND))
+        ) {
+          err = new LegacyV1FallbackError();
+        }
         cleanup();
         this.close(err);
         reject(err);
@@ -704,19 +860,86 @@ class LunaDBConnection {
         if (settled || this.isClosed) return;
         sock.setNoDelay(true);
         try {
-          const authFrame = buildFrame(
-            CMD_AUTHENTICATE,
-            authArg(username, "username"),
-            authArg(password, "password"),
-          );
+          if (v2Opts?.sendHello) {
+            const helloPayload = BSON.serialize({
+              protocol_version: 2,
+              client_name: "LunaDB-Client-NodeJS",
+              client_version: "2.0.0",
+              capabilities: [
+                "structured_errors",
+                "index_v2",
+                "schema",
+                "tx_options",
+                "auth_token",
+                "cursor",
+                "analyze",
+                "compact",
+              ],
+            });
+            const helloFrame = buildFrame(
+              CMD_HELLO,
+              bytesArg(helloPayload, "hello"),
+            );
+            let helloRes: CommandResponse;
+            awaitingHello = true;
+            try {
+              helloRes = await this.sendFrame(helloFrame, {
+                timeoutMs: effectiveTimeoutMs,
+              });
+            } catch (hErr: any) {
+              // Legacy v1 server or v1 mock server closed socket on unknown opcode 28
+              if (hErr instanceof LunaDBConnectionError) {
+                finishReject(new LegacyV1FallbackError());
+                return;
+              }
+              throw hErr;
+            } finally {
+              awaitingHello = false;
+            }
+            if (helloRes.status === STATUS_BAD_COMMAND) {
+              finishReject(new LegacyV1FallbackError());
+              return;
+            }
+            if (helloRes.status !== STATUS_OK) {
+              finishReject(
+                parseServerError(helloRes.status, helloRes.message, helloRes.data),
+              );
+              return;
+            }
+            if (helloRes.data.length > 0) {
+              try {
+                this.negotiatedServerInfo = BSON.deserialize(
+                  helloRes.data,
+                ) as ServerInfo;
+              } catch {
+                // Ignore malformed optional metadata
+              }
+            }
+          }
+
+          let authFrame: Buffer;
+          if (v2Opts?.token) {
+            authFrame = buildFrame(CMD_AUTH_TOKEN, {
+              kind: "str",
+              value: v2Opts.token,
+              maxLen: MAX_TOKEN_FIELD_LEN,
+              label: "token",
+            });
+          } else {
+            authFrame = buildFrame(
+              CMD_AUTHENTICATE,
+              authArg(username, "username"),
+              authArg(password, "password"),
+            );
+          }
           const res = await this.sendFrame(authFrame, {
             timeoutMs: effectiveTimeoutMs,
           });
           if (res.status !== STATUS_OK) {
-            finishReject(new LunaDBError(res.status, res.message));
+            finishReject(parseServerError(res.status, res.message, res.data));
             return;
           }
-          this.authenticatedUser = username;
+          this.authenticatedUser = v2Opts?.token ? "token" : username;
           finishResolve();
         } catch (err: any) {
           finishReject(
@@ -1025,7 +1248,7 @@ export class Tx {
         this.client.markUnauthenticated();
       }
       this.abortLocal();
-      throw new LunaDBError(res.status, res.message);
+      throw parseServerError(res.status, res.message, res.data);
     }
 
     if (
@@ -1034,7 +1257,7 @@ export class Tx {
     ) {
       // Logical server error: keep transaction OPEN and connection ALIVE
       // so the caller can invoke rollback() explicitly.
-      throw new LunaDBError(res.status, res.message);
+      throw parseServerError(res.status, res.message, res.data);
     }
 
     return res;
@@ -1218,12 +1441,12 @@ export class Tx {
         this.client.markUnauthenticated();
       }
       this.client.discardConnection(this.conn);
-      throw new LunaDBError(res.status, res.message);
+      throw parseServerError(res.status, res.message, res.data);
     }
 
     this.client.release(this.conn);
     if (res.status !== STATUS_OK) {
-      throw new LunaDBError(res.status, res.message);
+      throw parseServerError(res.status, res.message, res.data);
     }
     return { Message: res.message, message: res.message };
   }
@@ -1250,14 +1473,14 @@ export class Tx {
         this.client.markUnauthenticated();
       }
       this.client.discardConnection(this.conn);
-      throw new LunaDBError(res.status, res.message);
+      throw parseServerError(res.status, res.message, res.data);
     }
 
     // Server clears CurrentTransactionID before tm.Commit, so even on logical commit
     // failure the connection is clean and can safely return to the pool.
     this.client.release(this.conn);
     if (res.status !== STATUS_OK) {
-      throw new LunaDBError(res.status, res.message);
+      throw parseServerError(res.status, res.message, res.data);
     }
     return { Message: res.message, message: res.message };
   }
@@ -1281,6 +1504,8 @@ export class LunaDBClient {
   private readonly port: number;
   private readonly username: string;
   private password: string;
+  private token: string;
+  private readonly disableHello: boolean;
   private readonly serverCertPath: string | null;
   private readonly inlineCA?: string | Buffer | Array<string | Buffer>;
   private readonly servername?: string;
@@ -1296,6 +1521,8 @@ export class LunaDBClient {
   private closed = false;
   private authenticated = false;
   private authedUser: string | null = null;
+  private serverV1Fallback = false;
+  private negotiatedServerInfo: ServerInfo | null = null;
 
   private readonly allConnections = new Set<LunaDBConnection>();
   private readonly inFlightDials = new Set<LunaDBConnection>();
@@ -1348,6 +1575,8 @@ export class LunaDBClient {
     this.port = opts.port;
     this.username = opts.username ?? "";
     this.password = opts.password ?? "";
+    this.token = opts.token ?? "";
+    this.disableHello = opts.disableHello ?? false;
     this.serverCertPath = opts.serverCertPath ?? null;
     this.inlineCA = opts.ca;
     this.servername = opts.servername;
@@ -1382,6 +1611,14 @@ export class LunaDBClient {
     return this.authenticated && !this.closed ? this.authedUser : null;
   }
 
+  public get serverInfo(): ServerInfo | null {
+    if (!this.negotiatedServerInfo) return null;
+    return {
+      ...this.negotiatedServerInfo,
+      capabilities: [...this.negotiatedServerInfo.capabilities],
+    };
+  }
+
   public markUnauthenticated(): void {
     this.authenticated = false;
     this.authedUser = null;
@@ -1401,8 +1638,17 @@ export class LunaDBClient {
   }
 
   private validateCredentials(): void {
+    if (this.token) {
+      const tokLen = Buffer.byteLength(this.token, "utf8");
+      if (tokLen > MAX_TOKEN_FIELD_LEN) {
+        throw new LunaDBProtocolError(
+          `Auth token exceeds maximum length (${MAX_TOKEN_FIELD_LEN} bytes)`,
+        );
+      }
+      return;
+    }
     if (!this.username || !this.password) {
-      throw new LunaDBProtocolError("Username and password are required");
+      throw new LunaDBProtocolError("Username and password (or token) are required");
     }
     const userLen = Buffer.byteLength(this.username, "utf8");
     const passLen = Buffer.byteLength(this.password, "utf8");
@@ -1477,6 +1723,7 @@ export class LunaDBClient {
     this.authenticated = false;
     this.authedUser = null;
     this.password = "";
+    this.token = "";
 
     const closeErr = new LunaDBConnectionError("Client closed");
     while (this.waiters.length > 0) {
@@ -1531,6 +1778,7 @@ export class LunaDBClient {
     const conn = new LunaDBConnection();
     this.inFlightDials.add(conn);
 
+    const sendHello = !this.disableHello && !this.serverV1Fallback;
     try {
       await conn.connect(
         tlsOptions,
@@ -1542,9 +1790,14 @@ export class LunaDBClient {
           this.onSocketClosed(conn);
         },
         opts,
+        { token: this.token || undefined, sendHello },
       );
     } catch (err: unknown) {
       this.inFlightDials.delete(conn);
+      if (err instanceof LegacyV1FallbackError && !this.closed) {
+        this.serverV1Fallback = true;
+        return this.dialFreshConnection(opts);
+      }
       this.drainWaiters();
       throw err instanceof Error
         ? err
@@ -1558,6 +1811,9 @@ export class LunaDBClient {
       throw new LunaDBConnectionError("Client closed");
     }
 
+    if (conn.negotiatedServerInfo) {
+      this.negotiatedServerInfo = conn.negotiatedServerInfo;
+    }
     this.allConnections.add(conn);
     this.authenticated = true;
     this.authedUser = conn.authenticatedUser;
@@ -1758,7 +2014,7 @@ export class LunaDBClient {
         this.markUnauthenticated();
       }
       this.discardConnection(conn);
-      throw new LunaDBError(res.status, res.message);
+      throw parseServerError(res.status, res.message, res.data);
     }
 
     // Release healthy connection BEFORE invoking parser(res) or throwing logical errors,
@@ -1769,7 +2025,7 @@ export class LunaDBClient {
       res.status !== STATUS_OK &&
       !(allowNotFound && res.status === STATUS_NOT_FOUND)
     ) {
-      throw new LunaDBError(res.status, res.message);
+      throw parseServerError(res.status, res.message, res.data);
     }
 
     return parser(res);
@@ -1779,12 +2035,33 @@ export class LunaDBClient {
   // TRANSACTIONS
   // =========================================================================
 
-  public async begin(opts?: OperationOptions): Promise<Tx> {
+  public async begin(opts?: BeginOptions): Promise<Tx> {
     const conn = await this.acquire(opts);
+
+    let frame: Buffer = FRAME_BEGIN;
+    if (
+      opts &&
+      (opts.readOnly !== undefined ||
+        opts.txTimeoutMs !== undefined ||
+        opts.maxWriteBytes !== undefined)
+    ) {
+      const txOptsDoc: Record<string, any> = {};
+      if (opts.readOnly) txOptsDoc.read_only = true;
+      if (opts.txTimeoutMs !== undefined && opts.txTimeoutMs > 0) {
+        txOptsDoc.timeout_ms = opts.txTimeoutMs;
+      }
+      if (opts.maxWriteBytes !== undefined && opts.maxWriteBytes > 0) {
+        txOptsDoc.max_write_bytes = opts.maxWriteBytes;
+      }
+      frame = buildFrame(
+        CMD_BEGIN_EX,
+        bytesArg(this.serializeBSON(txOptsDoc), "tx_options"),
+      );
+    }
 
     let res: CommandResponse;
     try {
-      res = await conn.sendFrame(FRAME_BEGIN, {
+      res = await conn.sendFrame(frame, {
         timeoutMs: opts?.timeoutMs ?? this.defaultRequestTimeoutMs,
         signal: opts?.signal,
       });
@@ -1802,10 +2079,67 @@ export class LunaDBClient {
       } else {
         this.release(conn);
       }
-      throw new LunaDBError(res.status, res.message);
+      throw parseServerError(res.status, res.message, res.data);
     }
 
     return new Tx(this, conn, res.data.toString("utf8"));
+  }
+
+  /**
+   * Runs `fn` inside an MVCC Snapshot Isolation transaction with automatic commit, rollback on error,
+   * and exponential jittered retry on `ERR_MVCC_CONFLICT`.
+   */
+  public async runInTx<T>(
+    fn: (tx: Tx) => Promise<T>,
+    opts?: RunInTxOptions,
+  ): Promise<T> {
+    const maxRetries = Math.max(0, opts?.maxRetries ?? 5);
+    const baseBackoffMs = Math.max(1, opts?.baseBackoffMs ?? 10);
+
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (opts?.signal?.aborted) {
+        throw createAbortError(opts.signal);
+      }
+      const tx = await this.begin(opts);
+      let result: T;
+      try {
+        result = await fn(tx);
+      } catch (err) {
+        try {
+          await tx.rollback(opts);
+        } catch {
+          // Best-effort rollback on callback failure.
+        }
+        if (
+          err instanceof LunaDBError &&
+          err.code === ERR_MVCC_CONFLICT &&
+          attempt < maxRetries
+        ) {
+          lastErr = err;
+          await sleepWithSignal(baseBackoffMs, attempt, opts?.signal);
+          continue;
+        }
+        throw err;
+      }
+
+      try {
+        await tx.commit(opts);
+        return result;
+      } catch (commitErr) {
+        if (
+          commitErr instanceof LunaDBError &&
+          commitErr.code === ERR_MVCC_CONFLICT &&
+          attempt < maxRetries
+        ) {
+          lastErr = commitErr;
+          await sleepWithSignal(baseBackoffMs, attempt, opts?.signal);
+          continue;
+        }
+        throw commitErr;
+      }
+    }
+    throw lastErr;
   }
 
   // =========================================================================
@@ -2050,6 +2384,16 @@ export class LunaDBClient {
     query: Query,
     opts?: OperationOptions,
   ): Promise<T> {
+    const page = await this.collectionQueryPage<T>(col, query, opts);
+    return page.results;
+  }
+
+  /** Executes a query and returns both decoded results and optional keyset pagination nextCursor. */
+  public async collectionQueryPage<T = any>(
+    col: string,
+    query: Query,
+    opts?: OperationOptions,
+  ): Promise<QueryPageResult<T>> {
     const frame = buildStrBytesFrame(
       CMD_COLLECTION_QUERY,
       col,
@@ -2060,11 +2404,20 @@ export class LunaDBClient {
     return this.execute(
       frame,
       (r) => {
-        const decoded = this.deserializeBSON<{ results?: any }>(r.data);
-        if (decoded.results === null || decoded.results === undefined) {
-          return [] as unknown as T;
-        }
-        return decoded.results as T;
+        const decoded = this.deserializeBSON<{
+          results?: any;
+          next_cursor?: string;
+        }>(r.data);
+        const results =
+          decoded.results === null || decoded.results === undefined
+            ? ([] as unknown as T)
+            : (decoded.results as T);
+        const nextCursor =
+          typeof decoded.next_cursor === "string" &&
+          decoded.next_cursor.length > 0
+            ? decoded.next_cursor
+            : null;
+        return { results, nextCursor };
       },
       opts,
     );
@@ -2185,7 +2538,7 @@ export class LunaDBClient {
     );
   }
 
-  /** Triggers an atomic cross-shard hot backup on the server (root only). */
+  /** Triggers an online non-blocking .tar.zst hot backup on the server (root only). */
   public async backup(opts?: OperationOptions): Promise<MutationResult> {
     return this.execute(
       FRAME_BACKUP,
@@ -2205,6 +2558,161 @@ export class LunaDBClient {
       opts,
     );
   }
+
+  // =========================================================================
+  // PROTOCOL V2 COMMANDS (INDEX EX, SCHEMA, ANALYZE, COMPACT, FAST-AUTH TOKEN)
+  // =========================================================================
+
+  /** Creates an advanced v2 index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL). */
+  public async collectionIndexCreateEx(
+    col: string,
+    spec: IndexSpec,
+    opts?: OperationOptions,
+  ): Promise<MutationResult<IndexSpec>> {
+    const frame = buildStrBytesFrame(
+      CMD_INDEX_CREATE_EX,
+      col,
+      "collection",
+      this.serializeBSON(spec as any),
+      "index_spec",
+    );
+    return this.execute(
+      frame,
+      (r) => ({
+        Message: r.message,
+        message: r.message,
+        data: r.data.length > 0 ? this.deserializeBSON<IndexSpec>(r.data) : undefined,
+      }),
+      opts,
+    );
+  }
+
+  /** Sets or clears (pass null) optional BSON schema validation on a collection. */
+  public async collectionSchemaSet(
+    col: string,
+    schema: CollectionSchema | null,
+    opts?: OperationOptions,
+  ): Promise<MutationResult> {
+    const payload = schema ? this.serializeBSON(schema as any) : EMPTY_BUFFER;
+    const frame = buildStrBytesFrame(
+      CMD_COLLECTION_SCHEMA_SET,
+      col,
+      "collection",
+      payload,
+      "schema",
+    );
+    return this.execute(
+      frame,
+      (r) => ({ Message: r.message, message: r.message }),
+      opts,
+    );
+  }
+
+  /** Retrieves the configured BSON schema for a collection, or null if none is set. */
+  public async collectionSchemaGet(
+    col: string,
+    opts?: OperationOptions,
+  ): Promise<CollectionSchema | null> {
+    return this.execute(
+      buildFrame(CMD_COLLECTION_SCHEMA_GET, strArg(col, "collection")),
+      (r) => {
+        if (r.status === STATUS_NOT_FOUND || r.data.length === 0) {
+          return null;
+        }
+        return this.deserializeBSON<CollectionSchema>(r.data);
+      },
+      opts,
+      true,
+    );
+  }
+
+  /** Computes and persists optimizer statistics (_stats) for a collection. */
+  public async collectionAnalyze(
+    col: string,
+    opts?: OperationOptions,
+  ): Promise<AnalyzeResult> {
+    return this.execute(
+      buildFrame(CMD_ANALYZE, strArg(col, "collection")),
+      (r) => {
+        const d = this.deserializeBSON<{
+          collection?: string;
+          analyzed_indexes?: number;
+          estimated_doc_count?: number | bigint | Long;
+        }>(r.data);
+        return {
+          collection: d.collection ?? col,
+          analyzedIndexes: Number(d.analyzed_indexes ?? 0),
+          estimatedDocCount: Number(d.estimated_doc_count ?? 0),
+        };
+      },
+      opts,
+    );
+  }
+
+  /** Triggers Pebble LSM compaction on a collection or the full DB when omitted (root only). */
+  public async compact(
+    col: string = "",
+    opts?: OperationOptions,
+  ): Promise<MutationResult> {
+    return this.execute(
+      buildFrame(CMD_COMPACT, strArg(col, "collection")),
+      (r) => ({ Message: r.message, message: r.message }),
+      opts,
+    );
+  }
+
+  /** Issues a signed HMAC-SHA256 session token bound to the current user and auth generation. */
+  public async issueAuthToken(
+    ttlSeconds: number = 300,
+    opts?: OperationOptions,
+  ): Promise<TokenResult> {
+    const ttl = Math.max(0, Math.floor(ttlSeconds)) >>> 0;
+    const frame = Buffer.allocUnsafe(5);
+    frame.writeUInt8(CMD_TOKEN_ISSUE, 0);
+    frame.writeUInt32LE(ttl, 1);
+    return this.execute(
+      frame,
+      (r) => {
+        const d = this.deserializeBSON<{
+          token: string;
+          username: string;
+          expires_at: Date;
+        }>(r.data);
+        return {
+          token: d.token,
+          username: d.username,
+          expiresAt: d.expires_at instanceof Date ? d.expires_at : new Date(d.expires_at),
+        };
+      },
+      opts,
+    );
+  }
+}
+
+async function sleepWithSignal(
+  baseMs: number,
+  attempt: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const delay = baseMs * (1 << Math.min(attempt, 6));
+  const jitter = Math.floor(Math.random() * Math.max(1, delay / 2));
+  const ms = delay + jitter;
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal!));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
 
 export default LunaDBClient;
