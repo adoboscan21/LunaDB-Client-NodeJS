@@ -1,9 +1,9 @@
-# LunaDB Official Node.js, TypeScript & Edge Client (`lunadb-client`)
+# LunaDB Official Node.js, TypeScript & Edge Client (`lunadb-client` — `v2.1.0`)
 
-The official ESM/TypeScript connector for **LunaDB v2.0** (`v2.0.0`). Ships two complementary entry points in one package:
+The official ESM/TypeScript connector for **LunaDB v2.1.0** (`v2.1.0`). Ships two complementary entry points in one package:
 
-1. **`lunadb-client`** — Full-featured TLS 1.2+ binary protocol client for Node.js (`>= 20.19.0`) with connection pooling, `TCP_NODELAY`, automatic **Protocol v2** negotiation (`CmdHello`), structured error codes, **MVCC Snapshot Isolation** (`begin` / `runInTx`), industrial v2 indexes, BSON schemas, keyset cursor pagination, Fast-Auth HMAC-SHA256 session tokens, `AbortSignal` cancellation, and full `int64 > 2^53` fidelity.
-2. **`lunadb-client/http`** — Ultra-lightweight pure-ESM HTTP/2 Edge client using standard `globalThis.fetch` with **zero `node:*` built-in imports**, 100% compatible with **Cloudflare Workers**, **Vercel Edge**, **Deno Deploy**, **Bun**, browsers, and Node.js 20+.
+1. **`lunadb-client`** — Full-featured TLS 1.2+ binary protocol client for Node.js (`>= 20.19.0`) with `lunadb://` connection URI support (`new LunaDBClient("lunadb://...")` / `LunaDBClient.fromURI`), connection pooling, `maxIdleTimeMs` eviction, safe dead-socket read recovery, `TCP_NODELAY`, mandatory **Protocol v2.1** negotiation (`CmdHello`), structured error codes, **MVCC Snapshot Isolation** (`begin` / `runInTx`), industrial v2 indexes, BSON schemas, keyset cursor pagination, Fast-Auth HMAC-SHA256 session tokens, `AbortSignal` cancellation, and full `int64 > 2^53` fidelity.
+2. **`lunadb-client/http`** — Ultra-lightweight pure-ESM HTTP/2 Edge client using standard `globalThis.fetch` with **zero `node:*` built-in imports**, Scale-to-Zero wake-up retries (`maxWakeRetries`), and full compatibility with **Cloudflare Workers**, **Vercel Edge**, **Deno Deploy**, **Bun**, browsers, and Node.js 20+.
 
 ---
 
@@ -43,6 +43,12 @@ import {
   ERR_UNIQUE_VIOLATION,
   ERR_SCHEMA_VIOLATION,
   ERR_READ_ONLY_REPLICA,
+  ERR_QUOTA_EXCEEDED,
+  ERR_RATE_LIMITED,
+  ERR_TENANT_SUSPENDED,
+  ERR_ENDPOINT_WAKING,
+  ERR_FENCED_PRIMARY,
+  parseLunaDBURI,
   Long,
   Binary,
 } from "lunadb-client";
@@ -52,28 +58,41 @@ import {
 
 ## 2. Connection, TLS, Fast-Auth, BSON & Pool (`lunadb-client`)
 
+### Connecting via `lunadb://` URI (`new LunaDBClient(uri)` / `LunaDBClient.fromURI`)
+
+Both `lunadb://` and `lunadbs://` strictly enforce TLS 1.2+, support IPv6 literals (`[::1]`), and redact credentials and tokens on errors:
+
+```ts
+import { LunaDBClient } from "lunadb-client";
+
+const client = LunaDBClient.fromURI(
+  "lunadb://admin:CHANGE_ME@ep-abc123.us-east-1.lunadb.cloud:5876/default?poolSize=16&maxIdleTime=60s&connectTimeout=5s",
+);
+await client.connect();
+```
+
 ### `LunaDBClientOptions` Reference
 
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `host` | `string` | *(required)* | Server hostname, IPv4, or literal IPv6 address (e.g., `"::1"`). |
-| `port` | `number` | *(required)* | Server port (e.g., `5876`). |
+| `port` | `number` | `5876` | Server port. |
+| `database` | `string` | `""` | Optional target database/namespace announced during `CmdHello`. |
 | `username` | `string` | `""` | Username for `CmdAuthenticate`. |
 | `password` | `string` | `""` | Password for `CmdAuthenticate` (max 72 UTF-8 bytes for `bcrypt`). |
 | `token` | `string` | `""` | Optional Fast-Auth HMAC-SHA256 session token (uses `CmdAuthToken` instead of `username`/`password`). |
-| `disableHello` | `boolean` | `false` | Opt-out from automatic Protocol v2 `CmdHello` negotiation (auto-falls back to v1 on older servers). |
-| `serverCertPath` | `string \| null` | `null` | Path to a PEM server/CA certificate file. |
+| `serverCertPath` | `string \| null` | `null` | Path to a PEM server/CA certificate file (uses OS Root CAs when omitted). |
 | `ca` | `string \| Buffer \| Array<string \| Buffer>` | `undefined` | In-memory PEM CA certificate(s) (takes precedence over `serverCertPath`). |
 | `servername` | `string` | `host` | Explicit TLS SNI / certificate hostname override. |
 | `rejectUnauthorized` | `boolean` | `true` | Enforce strict TLS 1.2+ certificate verification (set `false` for local testing only). |
-| `poolSize` | `number` | `10` | Maximum concurrent pooled TLS sockets (`socket.setNoDelay(true)` enabled automatically). |
+| `poolSize` | `number` | `100` | Maximum concurrent pooled TLS sockets (`socket.setNoDelay(true)` enabled automatically). |
+| `maxIdleTimeMs` | `number` | `60000` | Evicts pooled idle sockets unused longer than this duration in ms (`<= 0` disables). |
+| `wakeRetryAttempts` | `number` | `3` | Bounded backoff retries when handshake receives `ERR_ENDPOINT_WAKING` (`<= 0` disables). |
 | `connectTimeoutMs` | `number` | `10000` | Timeout covering TCP connect, TLS handshake, `HELLO`, and `AUTH`. |
 | `requestTimeoutMs` | `number` | `30000` | Default per-command request timeout in ms. |
 | `acquireTimeoutMs` | `number` | `10000` | Maximum wait for an available pool slot when all connections are busy. |
 | `bsonSerializeOptions` | `SerializeOptions` | `{ ignoreUndefined: true }` | Options forwarded to `BSON.serialize`. |
 | `bsonDeserializeOptions` | `DeserializeOptions` | `{ promoteLongs: true }` | Options forwarded to `BSON.deserialize` (set `{ useBigInt64: true }` for native `bigint`). |
-
-> **Legacy constructor compatibility:** The legacy positional constructor `new LunaDBClient(host, port, username, password, serverCertPath, rejectUnauthorized, poolSize)` remains supported alongside the recommended options object.
 
 ### Connecting & Inspecting Server Info
 
@@ -415,8 +434,13 @@ await client.collectionQuery("orders", { limit: 100 }, { timeoutMs: 3000, signal
 try {
   await client.collectionItemSet("users", { email: "dup@example.com" }, "u2");
 } catch (err) {
-  if (err instanceof LunaDBError && err.code === ERR_UNIQUE_VIOLATION) {
-    console.log("Duplicate email!", err.details);
+  if (err instanceof LunaDBError) {
+    if (err.isUniqueViolation()) console.log("Duplicate email!", err.details);
+    if (err.isQuotaExceeded()) console.log("Quota exceeded:", err.details);
+    if (err.isRateLimited()) console.log("Rate limited (retryable)");
+    if (err.isTenantSuspended()) console.log("Instance suspended");
+    if (err.isEndpointWaking()) console.log("Scale-to-zero endpoint waking");
+    if (err.isFencedPrimary()) console.log("Primary lease fenced");
   }
 }
 ```
@@ -431,10 +455,11 @@ Import `lunadb-client/http` in **Cloudflare Workers**, **Vercel Edge**, **Deno D
 import { LunaDBHttpClient, LunaDBHttpError } from "lunadb-client/http";
 
 const db = new LunaDBHttpClient({
-  baseUrl: "https://db.example.com:8443",
+  baseUrl: "https://ep-abc123.us-east-1.lunadb.cloud",
   username: "admin",
   password: "CHANGE_ME_STRONG_ADMIN_PASSWORD",
   defaultTimeoutMs: 10000,
+  maxWakeRetries: 2, // Automatically retries 503 ERR_ENDPOINT_WAKING during Scale-to-Zero wake-up
 });
 
 // Exchange credentials once for a fast HMAC-SHA256 Bearer token (or pass `token` in constructor)
@@ -466,6 +491,6 @@ await db.collectionAnalyze("events");
 npm run build            # Compile TypeScript -> lunadb-client.{js,d.ts} & http-client.{js,d.ts}
 npm run typecheck        # Strict tsc --noEmit verification
 npm run test:unit        # Isolated unit test suite (node:test, no external server required)
-npm run test:integration # End-to-end integration suite against a local LunaDB v2.0 server
+npm run test:integration # End-to-end integration suite against a local LunaDB v2.1.0 server
 npm pack --dry-run       # Inspect clean 7-file ESM tarball contents
 ```

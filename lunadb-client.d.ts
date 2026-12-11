@@ -19,6 +19,12 @@ export declare const ERR_DISK_FULL = "ERR_DISK_FULL";
 export declare const ERR_KEY_EXISTS = "ERR_KEY_EXISTS";
 export declare const ERR_READ_ONLY_TX = "ERR_READ_ONLY_TX";
 export declare const ERR_AUTH_INVALID = "ERR_AUTH_INVALID";
+export declare const ERR_QUOTA_EXCEEDED = "ERR_QUOTA_EXCEEDED";
+export declare const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
+export declare const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
+export declare const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
+export declare const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export declare const DEFAULT_PORT = 5876;
 export declare const MAX_AUTH_FIELD_LEN = 1024;
 export declare const MAX_TOKEN_FIELD_LEN = 4096;
 export declare const MAX_HELLO_PAYLOAD_LEN: number;
@@ -41,6 +47,13 @@ export declare class LunaDBError extends Error {
         retryable?: boolean;
         details?: Record<string, any>;
     });
+    isQuotaExceeded(): boolean;
+    isRateLimited(): boolean;
+    isTenantSuspended(): boolean;
+    isEndpointWaking(): boolean;
+    isFencedPrimary(): boolean;
+    isMVCCConflict(): boolean;
+    isUniqueViolation(): boolean;
 }
 /** Network, socket, TLS, or closed-client/transaction transport error. */
 export declare class LunaDBConnectionError extends Error {
@@ -114,6 +127,7 @@ export interface ServerInfo {
     server_version: string;
     role: string;
     cluster_id: string;
+    term?: number;
     capabilities: string[];
 }
 export interface IndexFieldSpec {
@@ -172,29 +186,38 @@ export interface OperationOptions {
 }
 export interface LunaDBClientOptions {
     host: string;
-    port: number;
+    port?: number;
+    database?: string;
     username?: string;
     password?: string;
     /** Optional Fast-Auth HMAC-SHA256 session token (uses CmdAuthToken instead of username/password). */
     token?: string;
-    /** Optional opt-out from automatic Protocol v2 CmdHello negotiation. */
-    disableHello?: boolean;
     serverCertPath?: string | null;
     ca?: string | Buffer | Array<string | Buffer>;
     servername?: string;
     rejectUnauthorized?: boolean;
     poolSize?: number;
+    /** Evicts pooled idle sockets unused longer than this duration in ms (default 60000; <= 0 disables). */
+    maxIdleTimeMs?: number;
+    /** Bounded retries when handshake encounters ERR_ENDPOINT_WAKING (default 3; <= 0 disables). */
+    wakeRetryAttempts?: number;
     connectTimeoutMs?: number;
     requestTimeoutMs?: number;
     acquireTimeoutMs?: number;
     bsonSerializeOptions?: SerializeOptions;
     bsonDeserializeOptions?: DeserializeOptions;
 }
+/**
+ * Parses a `lunadb://` or `lunadbs://` connection URI into `LunaDBClientOptions`.
+ * Both schemes strictly enforce TLS 1.2+. Credentials and tokens are always redacted on errors.
+ */
+export declare function parseLunaDBURI(raw: string): LunaDBClientOptions;
 declare class LunaDBConnection {
     socket: tls.TLSSocket | null;
     isClosed: boolean;
     authenticatedUser: string | null;
     negotiatedServerInfo: ServerInfo | null;
+    lastUsedAt: number;
     private readonly rx;
     private activeRequest;
     private readonly sendQueue;
@@ -202,7 +225,7 @@ declare class LunaDBConnection {
     private connectAbort;
     connect(tlsOptions: tls.ConnectionOptions, username: string, password: string, connectTimeoutMs: number, onClosed: () => void, opts?: OperationOptions, v2Opts?: {
         token?: string;
-        sendHello?: boolean;
+        database?: string;
     }): Promise<void>;
     private handleClosed;
     private clearRequestHooks;
@@ -244,15 +267,17 @@ export declare class Tx {
 export declare class LunaDBClient {
     private readonly host;
     private readonly port;
+    private readonly targetDatabase;
     private readonly username;
     private password;
     private token;
-    private readonly disableHello;
     private readonly serverCertPath;
     private readonly inlineCA?;
     private readonly servername?;
     private readonly rejectUnauthorized;
     private readonly poolSize;
+    private readonly maxIdleTimeMs;
+    private readonly wakeRetryAttempts;
     private readonly connectTimeoutMs;
     readonly defaultRequestTimeoutMs: number;
     private readonly acquireTimeoutMs;
@@ -262,17 +287,17 @@ export declare class LunaDBClient {
     private closed;
     private authenticated;
     private authedUser;
-    private serverV1Fallback;
     private negotiatedServerInfo;
     private readonly allConnections;
     private readonly inFlightDials;
     private readonly idlePool;
     private readonly inUse;
     private readonly waiters;
-    /** Options-object constructor (recommended). */
-    constructor(options: LunaDBClientOptions);
-    /** Legacy positional constructor (kept for backwards compatibility). */
-    constructor(host: string, port: number, username?: string, password?: string, serverCertPath?: string | null, rejectUnauthorized?: boolean, poolSize?: number);
+    /** Creates a client from a `LunaDBClientOptions` object or a `lunadb://` / `lunadbs://` connection URI. */
+    constructor(optionsOrUri: LunaDBClientOptions | string);
+    /** Creates a `LunaDBClient` from a `lunadb://` or `lunadbs://` connection URI with optional overrides. */
+    static fromURI(uri: string, overrides?: Partial<LunaDBClientOptions>): LunaDBClient;
+    get database(): string;
     get isAuthenticatedSession(): boolean;
     get authenticatedUser(): string | null;
     get serverInfo(): ServerInfo | null;
@@ -288,14 +313,17 @@ export declare class LunaDBClient {
     private clearWaiterHooks;
     private settleWaiterResolve;
     private settleWaiterReject;
+    private isIdleExpired;
     private dialFreshConnection;
     private onSocketClosed;
     private drainWaiters;
     private acquire;
+    private acquireWithState;
     /** @internal Returns a healthy connection to the pool (idempotent per borrow). */
     release(conn: LunaDBConnection): void;
     /** @internal Closes and removes a broken connection from the pool and wakes waiters. */
     discardConnection(conn: LunaDBConnection): void;
+    private evictIdleUpTo;
     private execute;
     begin(opts?: BeginOptions): Promise<Tx>;
     /**

@@ -1,7 +1,7 @@
 {
   "name": "lunadb-client",
-  "version": "2.0.0",
-  "description": "Official Node.js and Edge HTTP/2 client library for LunaDB v2.0 - Pebble LSM + MVCC Snapshot Isolation document database.",
+  "version": "2.1.0",
+  "description": "Official Node.js and Edge HTTP/2 client library for LunaDB v2.1 - Pebble LSM + MVCC Snapshot Isolation document database.",
   "main": "./lunadb-client.js",
   "types": "./lunadb-client.d.ts",
   "type": "module",

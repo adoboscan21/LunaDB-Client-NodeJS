@@ -1,18 +1,54 @@
 /**
- * Lightweight pure-ESM HTTP/2 Edge client for LunaDB v2.0.
+ * Lightweight pure-ESM HTTP/2 Edge client for LunaDB v2.1.
  * Zero Node.js built-in imports (no node:tls, node:net, node:fs, node:buffer):
  * 100% compatible with Cloudflare Workers, Vercel Edge, Deno Deploy, Bun, browsers, and Node 20+.
  */
+export const ERR_MVCC_CONFLICT = "ERR_MVCC_CONFLICT";
+export const ERR_UNIQUE_VIOLATION = "ERR_UNIQUE_VIOLATION";
+export const ERR_SCHEMA_VIOLATION = "ERR_SCHEMA_VIOLATION";
+export const ERR_TIMEOUT = "ERR_TIMEOUT";
+export const ERR_RESOURCE_EXHAUSTED = "ERR_RESOURCE_EXHAUSTED";
+export const ERR_READ_ONLY_REPLICA = "ERR_READ_ONLY_REPLICA";
+export const ERR_DISK_FULL = "ERR_DISK_FULL";
+export const ERR_AUTH_INVALID = "ERR_AUTH_INVALID";
+export const ERR_QUOTA_EXCEEDED = "ERR_QUOTA_EXCEEDED";
+export const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
+export const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
+export const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
+export const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
 export class LunaDBHttpError extends Error {
     httpStatus;
     code;
     retryable;
-    constructor(httpStatus, code, message, retryable = false) {
+    details;
+    constructor(httpStatus, code, message, retryable = false, details) {
         super(`${code} (HTTP ${httpStatus}): ${message}`);
         this.name = "LunaDBHttpError";
         this.httpStatus = httpStatus;
         this.code = code;
         this.retryable = retryable;
+        this.details = details;
+    }
+    isQuotaExceeded() {
+        return this.code === ERR_QUOTA_EXCEEDED;
+    }
+    isRateLimited() {
+        return this.code === ERR_RATE_LIMITED;
+    }
+    isTenantSuspended() {
+        return this.code === ERR_TENANT_SUSPENDED;
+    }
+    isEndpointWaking() {
+        return this.code === ERR_ENDPOINT_WAKING;
+    }
+    isFencedPrimary() {
+        return this.code === ERR_FENCED_PRIMARY;
+    }
+    isMVCCConflict() {
+        return this.code === ERR_MVCC_CONFLICT;
+    }
+    isUniqueViolation() {
+        return this.code === ERR_UNIQUE_VIOLATION;
     }
 }
 function encodeBase64Utf8(str) {
@@ -23,12 +59,43 @@ function encodeBase64Utf8(str) {
     }
     return btoa(bin);
 }
+function createHttpAbortError(signal) {
+    if (signal.reason instanceof Error) {
+        return signal.reason;
+    }
+    const err = new Error(typeof signal.reason === "string" ? signal.reason : "Operation was aborted");
+    err.name = "AbortError";
+    return err;
+}
+async function sleepWakeBackoff(attempt, maxDelayMs, signal) {
+    if (signal?.aborted) {
+        throw createHttpAbortError(signal);
+    }
+    const base = 150 * (1 << Math.min(attempt, 4));
+    const jitter = Math.floor(Math.random() * 50);
+    const waitMs = Math.max(10, Math.min(base + jitter, maxDelayMs));
+    await new Promise((resolve, reject) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(createHttpAbortError(signal));
+        };
+        const timer = setTimeout(() => {
+            if (signal)
+                signal.removeEventListener("abort", onAbort);
+            resolve();
+        }, waitMs);
+        if (signal) {
+            signal.addEventListener("abort", onAbort, { once: true });
+        }
+    });
+}
 export class LunaDBHttpClient {
     baseUrl;
     username;
     password;
     tokenTtlSeconds;
     defaultTimeoutMs;
+    defaultMaxWakeRetries;
     fetchImpl;
     bearerToken;
     constructor(options) {
@@ -41,6 +108,7 @@ export class LunaDBHttpClient {
         this.bearerToken = options.token ?? null;
         this.tokenTtlSeconds = options.tokenTtlSeconds ?? 300;
         this.defaultTimeoutMs = options.defaultTimeoutMs ?? 15_000;
+        this.defaultMaxWakeRetries = Math.max(0, Math.floor(options.maxWakeRetries ?? 2));
         this.fetchImpl = options.fetch ?? globalThis.fetch;
         if (typeof this.fetchImpl !== "function") {
             throw new Error("No standard fetch implementation available in this runtime");
@@ -62,52 +130,71 @@ export class LunaDBHttpClient {
         throw new LunaDBHttpError(401, "ERR_AUTH_MISSING", "No token or username/password configured");
     }
     async requestJson(path, method, body, requireAuth = true, opts) {
-        const headers = {
-            Accept: "application/json",
-        };
-        if (body !== undefined) {
-            headers["Content-Type"] = "application/json";
-        }
-        if (requireAuth) {
-            headers["Authorization"] = this.buildAuthHeader();
-        }
-        const timeoutMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
-        const ac = new AbortController();
-        let timer = null;
-        const onExtAbort = () => ac.abort(opts?.signal?.reason);
-        if (opts?.signal) {
-            if (opts.signal.aborted) {
-                ac.abort(opts.signal.reason);
+        const totalBudgetMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
+        const deadlineMs = totalBudgetMs > 0 ? Date.now() + totalBudgetMs : 0;
+        const maxWakeRetries = Math.max(0, Math.floor(opts?.maxWakeRetries ?? this.defaultMaxWakeRetries));
+        const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
+        for (let attempt = 0; attempt <= maxWakeRetries; attempt++) {
+            if (opts?.signal?.aborted) {
+                throw createHttpAbortError(opts.signal);
             }
-            else {
+            const headers = {
+                Accept: "application/json",
+            };
+            if (serializedBody !== undefined) {
+                headers["Content-Type"] = "application/json";
+            }
+            if (requireAuth) {
+                headers["Authorization"] = this.buildAuthHeader();
+            }
+            let attemptTimeoutMs = 0;
+            if (deadlineMs > 0) {
+                attemptTimeoutMs = deadlineMs - Date.now();
+                if (attemptTimeoutMs <= 0) {
+                    throw new LunaDBHttpError(504, ERR_TIMEOUT, `HTTP request timed out after ${totalBudgetMs}ms`, true);
+                }
+            }
+            const ac = new AbortController();
+            let timer = null;
+            const onExtAbort = () => ac.abort(opts?.signal?.reason);
+            if (opts?.signal) {
                 opts.signal.addEventListener("abort", onExtAbort, { once: true });
             }
-        }
-        if (timeoutMs > 0) {
-            timer = setTimeout(() => {
-                ac.abort(new LunaDBHttpError(504, "ERR_TIMEOUT", `HTTP request timed out after ${timeoutMs}ms`, true));
-            }, timeoutMs);
-        }
-        try {
-            const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
-                method,
-                headers,
-                body: body !== undefined ? JSON.stringify(body) : undefined,
-                signal: ac.signal,
-            });
-            const parsed = (await resp.json().catch(() => ({})));
-            if (!resp.ok || parsed.ok === false) {
-                throw new LunaDBHttpError(resp.status, typeof parsed.code === "string" ? parsed.code : "ERR_HTTP", typeof parsed.error === "string" ? parsed.error : resp.statusText, Boolean(parsed.retryable));
+            if (attemptTimeoutMs > 0) {
+                timer = setTimeout(() => {
+                    ac.abort(new LunaDBHttpError(504, ERR_TIMEOUT, `HTTP request timed out after ${totalBudgetMs}ms`, true));
+                }, attemptTimeoutMs);
             }
-            return parsed;
-        }
-        finally {
-            if (timer)
-                clearTimeout(timer);
-            if (opts?.signal) {
-                opts.signal.removeEventListener("abort", onExtAbort);
+            try {
+                const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+                    method,
+                    headers,
+                    body: serializedBody,
+                    signal: ac.signal,
+                });
+                const parsed = (await resp.json().catch(() => ({})));
+                if (!resp.ok || parsed.ok === false) {
+                    const httpErr = new LunaDBHttpError(resp.status, typeof parsed.code === "string" ? parsed.code : "ERR_HTTP", typeof parsed.error === "string" ? parsed.error : resp.statusText, Boolean(parsed.retryable), parsed.details && typeof parsed.details === "object" ? parsed.details : undefined);
+                    if (httpErr.code === ERR_ENDPOINT_WAKING && attempt < maxWakeRetries) {
+                        const remaining = deadlineMs > 0 ? deadlineMs - Date.now() : 2_000;
+                        if (remaining > 20) {
+                            await sleepWakeBackoff(attempt, remaining - 10, opts?.signal);
+                            continue;
+                        }
+                    }
+                    throw httpErr;
+                }
+                return parsed;
+            }
+            finally {
+                if (timer)
+                    clearTimeout(timer);
+                if (opts?.signal) {
+                    opts.signal.removeEventListener("abort", onExtAbort);
+                }
             }
         }
+        throw new LunaDBHttpError(503, ERR_ENDPOINT_WAKING, "Endpoint is still waking up", true);
     }
     /** Exchanges username/password for a fast HMAC-SHA256 Bearer session token and stores it on this client. */
     async authenticate(ttlSeconds = this.tokenTtlSeconds, opts) {

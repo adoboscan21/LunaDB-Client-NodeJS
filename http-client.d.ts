@@ -1,10 +1,23 @@
 /**
- * Lightweight pure-ESM HTTP/2 Edge client for LunaDB v2.0.
+ * Lightweight pure-ESM HTTP/2 Edge client for LunaDB v2.1.
  * Zero Node.js built-in imports (no node:tls, node:net, node:fs, node:buffer):
  * 100% compatible with Cloudflare Workers, Vercel Edge, Deno Deploy, Bun, browsers, and Node 20+.
  */
+export declare const ERR_MVCC_CONFLICT = "ERR_MVCC_CONFLICT";
+export declare const ERR_UNIQUE_VIOLATION = "ERR_UNIQUE_VIOLATION";
+export declare const ERR_SCHEMA_VIOLATION = "ERR_SCHEMA_VIOLATION";
+export declare const ERR_TIMEOUT = "ERR_TIMEOUT";
+export declare const ERR_RESOURCE_EXHAUSTED = "ERR_RESOURCE_EXHAUSTED";
+export declare const ERR_READ_ONLY_REPLICA = "ERR_READ_ONLY_REPLICA";
+export declare const ERR_DISK_FULL = "ERR_DISK_FULL";
+export declare const ERR_AUTH_INVALID = "ERR_AUTH_INVALID";
+export declare const ERR_QUOTA_EXCEEDED = "ERR_QUOTA_EXCEEDED";
+export declare const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
+export declare const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
+export declare const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
+export declare const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
 export interface LunaDBHttpClientOptions {
-    /** Base URL of the LunaDB HTTP/2 Edge gateway (e.g. "https://db.example.com:8443"). */
+    /** Base URL of the LunaDB HTTP/2 Edge gateway (e.g. "https://ep-abc123.us-east-1.lunadb.cloud"). */
     baseUrl: string;
     /** Optional username for Fast-Auth token exchange (/v1/auth/token) or Basic Auth. */
     username?: string;
@@ -16,12 +29,15 @@ export interface LunaDBHttpClientOptions {
     tokenTtlSeconds?: number;
     /** Default per-request timeout in milliseconds (default 15000). */
     defaultTimeoutMs?: number;
+    /** Bounded retries when a Scale-to-Zero endpoint returns 503 ERR_ENDPOINT_WAKING (default 2; 0 disables). */
+    maxWakeRetries?: number;
     /** Custom fetch implementation (defaults to globalThis.fetch). */
     fetch?: typeof globalThis.fetch;
 }
 export interface HttpOperationOptions {
     timeoutMs?: number;
     signal?: AbortSignal;
+    maxWakeRetries?: number;
 }
 export interface HttpQueryPageResult<T = any> {
     results: T;
@@ -40,7 +56,15 @@ export declare class LunaDBHttpError extends Error {
     readonly httpStatus: number;
     readonly code: string;
     readonly retryable: boolean;
-    constructor(httpStatus: number, code: string, message: string, retryable?: boolean);
+    readonly details?: Record<string, any>;
+    constructor(httpStatus: number, code: string, message: string, retryable?: boolean, details?: Record<string, any>);
+    isQuotaExceeded(): boolean;
+    isRateLimited(): boolean;
+    isTenantSuspended(): boolean;
+    isEndpointWaking(): boolean;
+    isFencedPrimary(): boolean;
+    isMVCCConflict(): boolean;
+    isUniqueViolation(): boolean;
 }
 export declare class LunaDBHttpClient {
     private readonly baseUrl;
@@ -48,6 +72,7 @@ export declare class LunaDBHttpClient {
     private readonly password?;
     private readonly tokenTtlSeconds;
     private readonly defaultTimeoutMs;
+    private readonly defaultMaxWakeRetries;
     private readonly fetchImpl;
     private bearerToken;
     constructor(options: LunaDBHttpClientOptions);
@@ -61,6 +86,8 @@ export declare class LunaDBHttpClient {
         status: string;
         version: string;
         role: string;
+        cluster_id?: string;
+        term?: number;
     }>;
     collectionList(opts?: HttpOperationOptions): Promise<string[]>;
     collectionCreate(collection: string, opts?: HttpOperationOptions): Promise<void>;

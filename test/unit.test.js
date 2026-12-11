@@ -21,6 +21,13 @@ import {
   STATUS_BAD_COMMAND,
   STATUS_UNAUTHORIZED,
   ERR_MVCC_CONFLICT,
+  ERR_QUOTA_EXCEEDED,
+  ERR_RATE_LIMITED,
+  ERR_TENANT_SUSPENDED,
+  ERR_ENDPOINT_WAKING,
+  ERR_FENCED_PRIMARY,
+  DEFAULT_PORT,
+  parseLunaDBURI,
   MAX_BYTES_LEN,
   MAX_DELETE_KEYS_COUNT,
 } from "../lunadb-client.js";
@@ -160,14 +167,24 @@ async function startMockTLSServer(certBundle, onCommand) {
               socket.write(
                 encodeResp(
                   STATUS_OK,
-                  "OK: LunaDB v2.0.0 ready",
+                  "OK: LunaDB v2.1.0 ready",
                   Buffer.from(
                     BSON.serialize({
                       protocol_version: 2,
-                      server_version: "2.0.0",
+                      server_version: "2.1.0",
                       role: "primary",
                       cluster_id: "mock-cluster",
-                      capabilities: ["structured_errors", "index_v2", "schema", "tx_options", "auth_token", "cursor"],
+                      term: 1,
+                      capabilities: [
+                        "structured_errors",
+                        "index_v2",
+                        "schema",
+                        "tx_options",
+                        "auth_token",
+                        "cursor",
+                        "quota_errors",
+                        "timelines",
+                      ],
                     }),
                   ),
                 ),
@@ -1120,7 +1137,8 @@ test("Protocol v2: CmdHello negotiation, structured errors, runInTx MVCC retry, 
   try {
     await client.connect();
     assert.equal(client.serverInfo?.protocol_version, 2);
-    assert.equal(client.serverInfo?.server_version, "2.0.0");
+    assert.equal(client.serverInfo?.server_version, "2.1.0");
+    assert.equal(client.serverInfo?.term, 1);
 
     const val = await client.runInTx(async () => "committed-on-3rd", {
       maxRetries: 5,
@@ -1135,7 +1153,7 @@ test("Protocol v2: CmdHello negotiation, structured errors, runInTx MVCC retry, 
   }
 });
 
-test("Protocol v2: transparent v1 fallback when legacy server rejects CmdHello with STATUS_BAD_COMMAND", async () => {
+test("Protocol v2.1: CmdHello is mandatory (server rejecting CmdHello fails fast without legacy v1 fallback)", async () => {
   const certBundle = generateSelfSignedCert();
   const handler = async (socket, reader, cmd) => {
     if (cmd === 28) {
@@ -1159,14 +1177,254 @@ test("Protocol v2: transparent v1 fallback when legacy server rejects CmdHello w
   });
 
   try {
-    await client.connect();
-    assert.equal(client.isAuthenticatedSession, true);
-    assert.equal(client.serverInfo, null);
+    await assert.rejects(
+      () => client.connect(),
+      (err) => err instanceof LunaDBError && err.statusCode === STATUS_BAD_COMMAND,
+    );
+    assert.equal(srv.connectionCount, 1, "Must fail immediately without legacy v1 fallback redial");
   } finally {
     client.close();
     await srv.close();
     certBundle.cleanup();
   }
+});
+
+test("v2.1 URI parser, credential redaction, fromURI, and retired 7-arg positional constructor rejection", () => {
+  const parsed = parseLunaDBURI(
+    "lunadb://alice:S3cr3t%21Pass@ep-abc123.us-east-1.lunadb.cloud:15876/analytics?poolSize=16&maxIdleTime=45s&connectTimeout=4s&requestTimeout=15s&acquireTimeout=3s&servername=ep-abc123.lunadb.cloud&ca=/tmp/ca.pem&insecureSkipVerify=true&wakeRetryAttempts=4",
+  );
+  assert.equal(parsed.host, "ep-abc123.us-east-1.lunadb.cloud");
+  assert.equal(parsed.port, 15876);
+  assert.equal(parsed.database, "analytics");
+  assert.equal(parsed.username, "alice");
+  assert.equal(parsed.password, "S3cr3t!Pass");
+  assert.equal(parsed.poolSize, 16);
+  assert.equal(parsed.maxIdleTimeMs, 45_000);
+  assert.equal(parsed.connectTimeoutMs, 4_000);
+  assert.equal(parsed.requestTimeoutMs, 15_000);
+  assert.equal(parsed.acquireTimeoutMs, 3_000);
+  assert.equal(parsed.servername, "ep-abc123.lunadb.cloud");
+  assert.equal(parsed.serverCertPath, "/tmp/ca.pem");
+  assert.equal(parsed.rejectUnauthorized, false);
+  assert.equal(parsed.wakeRetryAttempts, 4);
+
+  const ipv6Opts = parseLunaDBURI("lunadbs://[::1]/tenant_a?token=v2.tok.sig");
+  assert.equal(ipv6Opts.host, "::1");
+  assert.equal(ipv6Opts.port, DEFAULT_PORT);
+  assert.equal(ipv6Opts.database, "tenant_a");
+  assert.equal(ipv6Opts.token, "v2.tok.sig");
+
+  const c1 = new LunaDBClient("lunadb://admin:pass@127.0.0.1:5876/prod");
+  assert.equal(c1.database, "prod");
+  c1.close();
+
+  const c2 = LunaDBClient.fromURI("lunadb://admin:pass@127.0.0.1:5876/dev", { poolSize: 4 });
+  assert.equal(c2.database, "dev");
+  c2.close();
+
+  // Retired 7-argument positional constructor must throw TypeError
+  assert.throws(
+    () => new LunaDBClient("127.0.0.1", 5876, "admin", "pass", null, false, 5),
+    TypeError,
+  );
+
+  // Bad URIs must redact secrets
+  for (const bad of [
+    "http://admin:UltraSecretPass99@127.0.0.1:5876",
+    "lunadb://admin:UltraSecretPass99@:5876?token=UltraSecretTok88",
+    "lunadb://admin:UltraSecretPass99@127.0.0.1:99999?token=UltraSecretTok88",
+  ]) {
+    assert.throws(
+      () => parseLunaDBURI(bad),
+      (err) =>
+        !String(err.message).includes("UltraSecretPass99") &&
+        !String(err.message).includes("UltraSecretTok88"),
+    );
+  }
+});
+
+test("v2.1 maxIdleTimeMs eviction, dead-socket read recovery, and zero mutation retry", async () => {
+  let dropNextGet = false;
+  let setHits = 0;
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 9) {
+      await reader.readString();
+      const key = await reader.readString();
+      if (dropNextGet) {
+        dropNextGet = false;
+        socket.destroy();
+        return false;
+      }
+      socket.write(encodeResp(STATUS_OK, "OK", BSON.serialize({ _id: key })));
+      return true;
+    }
+    if (cmd === 7) {
+      await reader.readString();
+      await reader.readString();
+      await reader.readBytes();
+      setHits++;
+      socket.destroy();
+      return false;
+    }
+    return false;
+  });
+
+  const client = LunaDBClient.fromURI(
+    `lunadb://admin:adminpass@${srv.host}:${srv.port}/app_db?maxIdleTime=60ms&poolSize=2`,
+    { ca: certs.cert },
+  );
+
+  try {
+    await client.connect();
+    assert.equal(srv.connectionCount, 1);
+
+    // 1. Dead reused idle socket on idempotent Get heals transparently!
+    dropNextGet = true;
+    const got1 = await client.collectionItemGet("items", "k1");
+    assert.equal(got1.found, true);
+    assert.equal(got1.value._id, "k1");
+    assert.equal(srv.connectionCount, 2);
+
+    // 2. Wait past maxIdleTimeMs (60ms) -> evicts idle socket #2 and dials #3!
+    await new Promise((r) => setTimeout(r, 90));
+    const got2 = await client.collectionItemGet("items", "k2");
+    assert.equal(got2.found, true);
+    assert.equal(srv.connectionCount, 3);
+
+    // 3. Reused idle socket dropping on non-idempotent Set MUST NOT retry!
+    await assert.rejects(
+      () => client.collectionItemSet("items", { v: 1 }, "mut1"),
+      LunaDBConnectionError,
+    );
+    assert.equal(setHits, 1, "Non-idempotent Set must never be retried after hitting wire");
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("v2.1 ERR_ENDPOINT_WAKING bounded retries (TCP & Edge HTTP) and 5 Open Core error predicates", async () => {
+  let helloHits = 0;
+  const handler = async (socket, reader, cmd) => {
+    if (cmd === 28) {
+      const helloBytes = await reader.readBytes();
+      const helloDoc = BSON.deserialize(helloBytes);
+      assert.equal(helloDoc.database, "serverless_db");
+      helloHits++;
+      if (helloHits <= 2) {
+        socket.write(
+          encodeResp(
+            STATUS_ERROR,
+            "ERROR: endpoint waking",
+            Buffer.from(
+              BSON.serialize({
+                code: ERR_ENDPOINT_WAKING,
+                message: "waking up",
+                retryable: true,
+              }),
+            ),
+          ),
+        );
+        return false;
+      }
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(
+            BSON.serialize({
+              protocol_version: 2,
+              server_version: "2.1.0",
+              role: "primary",
+              cluster_id: "woke",
+              term: 4,
+              capabilities: ["quota_errors", "timelines"],
+            }),
+          ),
+        ),
+      );
+      return true;
+    }
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 1) {
+      const col = await reader.readString();
+      const codeMap = {
+        quota: ERR_QUOTA_EXCEEDED,
+        rate: ERR_RATE_LIMITED,
+        susp: ERR_TENANT_SUSPENDED,
+        fenced: ERR_FENCED_PRIMARY,
+      };
+      const code = codeMap[col] || ERR_QUOTA_EXCEEDED;
+      socket.write(
+        encodeResp(
+          STATUS_ERROR,
+          `ERROR: ${code}`,
+          Buffer.from(BSON.serialize({ code, message: code, retryable: code === ERR_RATE_LIMITED })),
+        ),
+      );
+      return true;
+    }
+    return false;
+  };
+  handler._rawHello = true;
+
+  const srv = await startMockTLSServer(certs, handler);
+  const client = LunaDBClient.fromURI(
+    `lunadb://admin:adminpass@${srv.host}:${srv.port}/serverless_db?wakeRetryAttempts=3`,
+    { ca: certs.cert },
+  );
+
+  try {
+    await client.connect();
+    assert.equal(helloHits, 3);
+    assert.equal(client.serverInfo?.term, 4);
+
+    await assert.rejects(
+      () => client.collectionCreate("quota"),
+      (err) => err instanceof LunaDBError && err.isQuotaExceeded(),
+    );
+    await assert.rejects(
+      () => client.collectionCreate("rate"),
+      (err) => err instanceof LunaDBError && err.isRateLimited(),
+    );
+    await assert.rejects(
+      () => client.collectionCreate("susp"),
+      (err) => err instanceof LunaDBError && err.isTenantSuspended(),
+    );
+    await assert.rejects(
+      () => client.collectionCreate("fenced"),
+      (err) => err instanceof LunaDBError && err.isFencedPrimary(),
+    );
+  } finally {
+    client.close();
+    await srv.close();
+  }
+
+  // Edge HTTP client maxWakeRetries + predicates
+  let httpHits = 0;
+  const httpClient = new LunaDBHttpClient({
+    baseUrl: "https://ep-waking.lunadb.cloud",
+    token: "v2.edge.tok",
+    maxWakeRetries: 2,
+    fetch: async () => {
+      httpHits++;
+      if (httpHits <= 2) {
+        return new Response(
+          JSON.stringify({ ok: false, code: ERR_ENDPOINT_WAKING, error: "waking", retryable: true }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, collections: ["ready_col"] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+  const cols = await httpClient.collectionList();
+  assert.deepEqual(cols, ["ready_col"]);
+  assert.equal(httpHits, 3);
 });
 
 test("Edge HTTP/2 sub-export (lunadb-client/http): pure fetch client with zero node:* imports", async () => {

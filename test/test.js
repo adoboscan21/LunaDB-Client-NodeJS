@@ -398,10 +398,11 @@ async function main() {
       });
     }
 
-    // PHASE 9B: Protocol v2 Features (ServerInfo, IndexCreateEx, Schema, Analyze, Cursor, MVCC RunInTx, Fast-Auth Token)
-    await runTest("21b. Protocol v2: Indexes, Schema, Analyze, Cursor, MVCC runInTx & Token Auth", async () => {
+    // PHASE 9B: Protocol v2.1 Features (ServerInfo, URI client, IndexCreateEx, Schema, Analyze, Cursor, MVCC RunInTx, Fast-Auth Token)
+    await runTest("21b. Protocol v2.1: URI Client, Indexes, Schema, Analyze, Cursor, MVCC runInTx & Token Auth", async () => {
       assert.strictEqual(client.serverInfo?.protocol_version, 2);
-      assert.strictEqual(client.serverInfo?.server_version, "2.0.0");
+      assert.strictEqual(client.serverInfo?.server_version, "2.1.0");
+      assert.ok((client.serverInfo?.term ?? 0) >= 1);
 
       const v2Col = `v2_node_${runId}`;
       await client.collectionCreate(v2Col);
@@ -492,17 +493,17 @@ async function main() {
         );
         await roTx.rollback();
 
-        // Fast-Auth Token
+        // Fast-Auth Token via lunadb:// URI connection
         const tok = await client.issueAuthToken(300);
         assert.ok(tok.token.startsWith("v2."));
-        const tokClient = new LunaDBClient({
-          host,
-          port,
-          token: tok.token,
-          serverCertPath: certPath,
-          rejectUnauthorized,
-          poolSize: 1,
-        });
+        const uriHost = host.includes(":") ? `[${host}]` : host;
+        const tokClient = LunaDBClient.fromURI(
+          `lunadb://${uriHost}:${port}/default?token=${encodeURIComponent(tok.token)}&poolSize=1`,
+          {
+            serverCertPath: certPath,
+            rejectUnauthorized,
+          },
+        );
         try {
           await tokClient.connect();
           const cols = await tokClient.collectionList();
