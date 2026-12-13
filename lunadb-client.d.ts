@@ -323,7 +323,8 @@ export declare class LunaDBClient {
     release(conn: LunaDBConnection): void;
     /** @internal Closes and removes a broken connection from the pool and wakes waiters. */
     discardConnection(conn: LunaDBConnection): void;
-    private evictIdleUpTo;
+    /** @internal */
+    evictIdleUpTo(cutoffMs: number): void;
     private execute;
     begin(opts?: BeginOptions): Promise<Tx>;
     /**

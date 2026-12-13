@@ -1473,3 +1473,319 @@ test("Edge HTTP/2 sub-export (lunadb-client/http): pure fetch client with zero n
     (err) => err instanceof LunaDBHttpError && err.httpStatus === 409 && err.code === "ERR_UNIQUE_VIOLATION",
   );
 });
+
+test("Wave 3 (P1-11): dialFreshConnection keeps poolSize reservation across ERR_ENDPOINT_WAKING backoff", async () => {
+  let concurrentHandshakes = 0;
+  let maxObservedConcurrentHandshakes = 0;
+  let totalHelloAttempts = 0;
+
+  const handler = async (socket, reader, cmd) => {
+    if (cmd === 28) {
+      concurrentHandshakes++;
+      if (concurrentHandshakes > maxObservedConcurrentHandshakes) {
+        maxObservedConcurrentHandshakes = concurrentHandshakes;
+      }
+      try {
+        await reader.readBytes();
+        await new Promise((r) => setTimeout(r, 15));
+        totalHelloAttempts++;
+        if (totalHelloAttempts <= 4) {
+          socket.write(
+            encodeResp(
+              STATUS_ERROR,
+              "ERROR: waking",
+              Buffer.from(
+                BSON.serialize({
+                  code: ERR_ENDPOINT_WAKING,
+                  message: "waking up",
+                  retryable: true,
+                }),
+              ),
+            ),
+          );
+          return false;
+        }
+        socket.write(
+          encodeResp(
+            STATUS_OK,
+            "OK",
+            Buffer.from(
+              BSON.serialize({
+                protocol_version: 2,
+                server_version: "2.1.0",
+                role: "primary",
+                cluster_id: "cls-cap",
+                term: 1,
+                capabilities: ["quota_errors", "timelines"],
+              }),
+            ),
+          ),
+        );
+        return true;
+      } finally {
+        concurrentHandshakes--;
+      }
+    }
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 3) {
+      socket.write(
+        encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ list: ["c1"] }))),
+      );
+      return true;
+    }
+    return false;
+  };
+  handler._rawHello = true;
+
+  const srv = await startMockTLSServer(certs, handler);
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 2,
+    wakeRetryAttempts: 4,
+  });
+
+  try {
+    const burst = await Promise.all(
+      Array.from({ length: 8 }, () => client.collectionList()),
+    );
+    assert.equal(burst.length, 8);
+    assert.ok(
+      maxObservedConcurrentHandshakes <= 2,
+      `Expected concurrent dials <= poolSize (2), observed ${maxObservedConcurrentHandshakes}`,
+    );
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("Wave 3 (P1-11): begin() recovers from dead reused idle socket and HA errors evict stale idle pool", async () => {
+  let dropFirstBegin = true;
+  let triggerFenced = false;
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 3) {
+      if (triggerFenced) {
+        socket.write(
+          encodeResp(
+            STATUS_ERROR,
+            "ERROR: fenced",
+            Buffer.from(
+              BSON.serialize({
+                code: ERR_FENCED_PRIMARY,
+                message: "primary lease expired",
+                retryable: true,
+              }),
+            ),
+          ),
+        );
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      socket.write(
+        encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ list: ["u"] }))),
+      );
+      return true;
+    }
+    if (cmd === 25) {
+      if (dropFirstBegin) {
+        dropFirstBegin = false;
+        socket.destroy();
+        return false;
+      }
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-healed")));
+      return true;
+    }
+    if (cmd === 27) {
+      socket.write(encodeResp(STATUS_OK, "OK"));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 3,
+  });
+
+  try {
+    // Populate 3 idle connections
+    await Promise.all([
+      client.collectionList(),
+      client.collectionList(),
+      client.collectionList(),
+    ]);
+    assert.equal(srv.connectionCount, 3);
+
+    // 1. begin() hits a dead reused idle socket -> evicts older idle siblings + succeeds on 1 retry
+    const tx = await client.begin();
+    assert.equal(tx.id, "tx-healed");
+    await tx.rollback();
+    assert.equal(srv.connectionCount, 4);
+
+    // Repopulate 2 idle sockets, then emit ERR_FENCED_PRIMARY -> must discard active + evict idle peers
+    await Promise.all([client.collectionList(), client.collectionList()]);
+    const beforeFenceConns = srv.connectionCount;
+    triggerFenced = true;
+    await assert.rejects(
+      () => client.collectionList(),
+      (err) => err instanceof LunaDBError && err.isFencedPrimary(),
+    );
+    triggerFenced = false;
+
+    // Next call must dial a brand new connection because all stale idle peers were evicted
+    await client.collectionList();
+    assert.ok(
+      srv.connectionCount > beforeFenceConns,
+      "Expected fresh dial after ERR_FENCED_PRIMARY evicted idle pool",
+    );
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("Wave 3 (P3-03): LunaDBHttpClient auto-reauthenticates once on 401 ERR_AUTH_INVALID and normalizes collectionAnalyze()", async () => {
+  let authCalls = 0;
+  let sawExpiredBearer = false;
+
+  const httpClient = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    username: "appuser",
+    password: "TestPassword#2026",
+    token: "v2.expired.token",
+    fetch: async (url, init) => {
+      if (url.endsWith("/v1/auth/token")) {
+        authCalls++;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            token: "v2.refreshed.token",
+            username: "appuser",
+            expires_at: "2099-01-01T00:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (init.headers.Authorization === "Bearer v2.expired.token") {
+        sawExpiredBearer = true;
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            code: "ERR_AUTH_INVALID",
+            error: "token expired",
+            retryable: false,
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      assert.equal(init.headers.Authorization, "Bearer v2.refreshed.token");
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          collection: "orders",
+          analyzed_indexes: 3,
+          estimated_doc_count: 250,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+
+  const analyzed = await httpClient.collectionAnalyze("orders");
+  assert.equal(sawExpiredBearer, true);
+  assert.equal(authCalls, 1);
+  assert.equal(httpClient.token, "v2.refreshed.token");
+  assert.deepEqual(analyzed, {
+    collection: "orders",
+    analyzedIndexes: 3,
+    estimatedDocCount: 250,
+  });
+});
+
+test("R2-03: Pipelined Tx operations abort sendQueue immediately with structured error on ERR_FENCED_PRIMARY and ERR_TENANT_SUSPENDED without pumping queued frames", async () => {
+  for (const targetCode of [ERR_FENCED_PRIMARY, ERR_TENANT_SUSPENDED]) {
+    const seenSetKeys = [];
+
+    const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+      if (cmd === 18) return handleAuth(socket, reader);
+      if (cmd === 25) {
+        socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-pipe")));
+        return true;
+      }
+      if (cmd === 7) {
+        await reader.readString(); // collection
+        const key = await reader.readString();
+        await reader.readBytes(); // BSON doc
+        seenSetKeys.push(key);
+        socket.write(
+          encodeResp(
+            STATUS_ERROR,
+            `ERROR: ${targetCode}`,
+            Buffer.from(
+              BSON.serialize({
+                code: targetCode,
+                message: `rejected with ${targetCode}`,
+                retryable: true,
+              }),
+            ),
+          ),
+        );
+        // Keep server side briefly open so any buggy pumpNext() write would arrive and be recorded.
+        await new Promise((r) => setTimeout(r, 80));
+        return false;
+      }
+      return false;
+    });
+
+    const client = new LunaDBClient({
+      host: srv.host,
+      port: srv.port,
+      username: "admin",
+      password: "adminpass",
+      ca: certs.cert,
+      poolSize: 1,
+    });
+
+    try {
+      await client.connect();
+      const tx = await client.begin();
+
+      const [r1, r2] = await Promise.allSettled([
+        tx.collectionItemSet("orders", { seq: 1 }, "k1"),
+        tx.collectionItemSet("orders", { seq: 2 }, "k2"),
+      ]);
+
+      // Give network loop time to ensure no second frame was flushed onto the socket.
+      await new Promise((r) => setTimeout(r, 50));
+
+      assert.deepEqual(
+        seenSetKeys,
+        ["k1"],
+        `Expected pumpNext() not to dispatch k2 after ${targetCode}, got ${JSON.stringify(seenSetKeys)}`,
+      );
+      assert.equal(r1.status, "rejected");
+      assert.ok(
+        r1.reason instanceof LunaDBError && r1.reason.code === targetCode,
+        `Expected r1 rejected with structured ${targetCode}, got ${r1.reason}`,
+      );
+      assert.equal(r2.status, "rejected");
+      assert.ok(
+        r2.reason instanceof LunaDBError && r2.reason.code === targetCode,
+        `Expected queued r2 rejected with structured ${targetCode}, got ${r2.reason}`,
+      );
+    } finally {
+      client.close();
+      await srv.close();
+    }
+  }
+});

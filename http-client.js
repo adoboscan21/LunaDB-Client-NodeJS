@@ -134,6 +134,7 @@ export class LunaDBHttpClient {
         const deadlineMs = totalBudgetMs > 0 ? Date.now() + totalBudgetMs : 0;
         const maxWakeRetries = Math.max(0, Math.floor(opts?.maxWakeRetries ?? this.defaultMaxWakeRetries));
         const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
+        let reauthed = false;
         for (let attempt = 0; attempt <= maxWakeRetries; attempt++) {
             if (opts?.signal?.aborted) {
                 throw createHttpAbortError(opts.signal);
@@ -144,6 +145,8 @@ export class LunaDBHttpClient {
             if (serializedBody !== undefined) {
                 headers["Content-Type"] = "application/json";
             }
+            const usedBearer = requireAuth && Boolean(this.bearerToken);
+            const sentToken = this.bearerToken;
             if (requireAuth) {
                 headers["Authorization"] = this.buildAuthHeader();
             }
@@ -175,6 +178,20 @@ export class LunaDBHttpClient {
                 const parsed = (await resp.json().catch(() => ({})));
                 if (!resp.ok || parsed.ok === false) {
                     const httpErr = new LunaDBHttpError(resp.status, typeof parsed.code === "string" ? parsed.code : "ERR_HTTP", typeof parsed.error === "string" ? parsed.error : resp.statusText, Boolean(parsed.retryable), parsed.details && typeof parsed.details === "object" ? parsed.details : undefined);
+                    if (requireAuth &&
+                        usedBearer &&
+                        !reauthed &&
+                        resp.status === 401 &&
+                        httpErr.code === ERR_AUTH_INVALID &&
+                        Boolean(this.username && this.password)) {
+                        reauthed = true;
+                        if (this.bearerToken === sentToken) {
+                            this.bearerToken = null;
+                        }
+                        await this.authenticate(this.tokenTtlSeconds, opts);
+                        attempt--;
+                        continue;
+                    }
                     if (httpErr.code === ERR_ENDPOINT_WAKING && attempt < maxWakeRetries) {
                         const remaining = deadlineMs > 0 ? deadlineMs - Date.now() : 2_000;
                         if (remaining > 20) {
@@ -256,7 +273,14 @@ export class LunaDBHttpClient {
         await this.requestJson("/v1/rpc", "POST", { op: "schema_set", collection, schema }, true, opts);
     }
     async collectionAnalyze(collection, opts) {
-        return this.requestJson("/v1/rpc", "POST", { op: "analyze", collection }, true, opts);
+        const raw = await this.requestJson("/v1/rpc", "POST", { op: "analyze", collection }, true, opts);
+        return {
+            collection: typeof raw.collection === "string" && raw.collection.length > 0
+                ? raw.collection
+                : collection,
+            analyzedIndexes: Number(raw.analyzedIndexes ?? raw.analyzed_indexes ?? 0),
+            estimatedDocCount: Number(raw.estimatedDocCount ?? raw.estimated_doc_count ?? 0),
+        };
     }
 }
 export default LunaDBHttpClient;

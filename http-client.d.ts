@@ -52,6 +52,11 @@ export interface HttpTokenResult {
     username: string;
     expiresAt: string;
 }
+export interface HttpAnalyzeResult {
+    collection: string;
+    analyzedIndexes: number;
+    estimatedDocCount: number;
+}
 export declare class LunaDBHttpError extends Error {
     readonly httpStatus: number;
     readonly code: string;
@@ -100,8 +105,6 @@ export declare class LunaDBHttpClient {
     collectionQueryPage<T = any>(collection: string, query: Record<string, any>, opts?: HttpOperationOptions): Promise<HttpQueryPageResult<T>>;
     collectionIndexCreateEx(collection: string, indexSpec: Record<string, any>, opts?: HttpOperationOptions): Promise<Record<string, any>>;
     collectionSchemaSet(collection: string, schema: Record<string, any> | null, opts?: HttpOperationOptions): Promise<void>;
-    collectionAnalyze(collection: string, opts?: HttpOperationOptions): Promise<{
-        analyzed_indexes: number;
-    }>;
+    collectionAnalyze(collection: string, opts?: HttpOperationOptions): Promise<HttpAnalyzeResult>;
 }
 export default LunaDBHttpClient;

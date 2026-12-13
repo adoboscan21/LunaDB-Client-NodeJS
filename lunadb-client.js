@@ -99,13 +99,36 @@ export function getStatusString(status) {
             return "UNKNOWN_STATUS";
     }
 }
-function serverWillCloseConnection(status, message) {
+function isPoolGenerationEvictionCode(code) {
+    return (code === ERR_FENCED_PRIMARY ||
+        code === ERR_TENANT_SUSPENDED ||
+        code === ERR_ENDPOINT_WAKING);
+}
+function extractStructuredErrorCode(status, data) {
+    if (status === STATUS_OK || !data || data.length === 0) {
+        return undefined;
+    }
+    try {
+        const parsed = BSON.deserialize(data);
+        if (typeof parsed.code === "string" && parsed.code.length > 0) {
+            return parsed.code;
+        }
+    }
+    catch {
+        // Non-BSON error payload; fall through.
+    }
+    return undefined;
+}
+function serverWillCloseConnection(status, message, data) {
     if (status === STATUS_BAD_COMMAND) {
         return true;
     }
     if (status === STATUS_UNAUTHORIZED &&
         (message.includes("Session invalidated") ||
             message.includes("Please authenticate first"))) {
+        return true;
+    }
+    if (isPoolGenerationEvictionCode(extractStructuredErrorCode(status, data))) {
         return true;
     }
     return false;
@@ -904,9 +927,9 @@ class LunaDBConnection {
             this.activeRequest = null;
             this.clearRequestHooks(req);
             req.resolve({ status, message, data });
-            if (serverWillCloseConnection(status, message)) {
+            if (serverWillCloseConnection(status, message, data)) {
                 // Server closes the socket immediately; reject any queued requests without writing to it.
-                this.close(new LunaDBError(status, message));
+                this.close(parseServerError(status, message, data));
                 return;
             }
             if (this.sendQueue.length > 0) {
@@ -1052,11 +1075,15 @@ export class Tx {
             this.abortLocal();
             throw err;
         }
-        if (serverWillCloseConnection(res.status, res.message)) {
+        if (serverWillCloseConnection(res.status, res.message, res.data)) {
             if (res.status === STATUS_UNAUTHORIZED) {
                 this.client.markUnauthenticated();
             }
+            const evictPool = isPoolGenerationEvictionCode(extractStructuredErrorCode(res.status, res.data));
             this.abortLocal();
+            if (evictPool) {
+                this.client.evictIdleUpTo(Date.now());
+            }
             throw parseServerError(res.status, res.message, res.data);
         }
         if (res.status !== STATUS_OK &&
@@ -1137,11 +1164,15 @@ export class Tx {
             this.client.discardConnection(this.conn);
             throw err;
         }
-        if (serverWillCloseConnection(res.status, res.message)) {
+        if (serverWillCloseConnection(res.status, res.message, res.data)) {
             if (res.status === STATUS_UNAUTHORIZED) {
                 this.client.markUnauthenticated();
             }
+            const evictPool = isPoolGenerationEvictionCode(extractStructuredErrorCode(res.status, res.data));
             this.client.discardConnection(this.conn);
+            if (evictPool) {
+                this.client.evictIdleUpTo(Date.now());
+            }
             throw parseServerError(res.status, res.message, res.data);
         }
         this.client.release(this.conn);
@@ -1166,11 +1197,15 @@ export class Tx {
             this.client.discardConnection(this.conn);
             throw err;
         }
-        if (serverWillCloseConnection(res.status, res.message)) {
+        if (serverWillCloseConnection(res.status, res.message, res.data)) {
             if (res.status === STATUS_UNAUTHORIZED) {
                 this.client.markUnauthenticated();
             }
+            const evictPool = isPoolGenerationEvictionCode(extractStructuredErrorCode(res.status, res.data));
             this.client.discardConnection(this.conn);
+            if (evictPool) {
+                this.client.evictIdleUpTo(Date.now());
+            }
             throw parseServerError(res.status, res.message, res.data);
         }
         // Server clears CurrentTransactionID before tm.Commit, so even on logical commit
@@ -1399,10 +1434,12 @@ export class LunaDBClient {
             const w = this.waiters.shift();
             this.settleWaiterReject(w, closeErr);
         }
-        const snapshot = [
-            ...Array.from(this.allConnections),
-            ...Array.from(this.inFlightDials),
-        ];
+        const snapshot = [...Array.from(this.allConnections)];
+        for (const resv of this.inFlightDials) {
+            if (resv.conn) {
+                snapshot.push(resv.conn);
+            }
+        }
         this.allConnections.clear();
         this.inFlightDials.clear();
         this.idlePool.length = 0;
@@ -1442,58 +1479,69 @@ export class LunaDBClient {
     async dialFreshConnection(opts) {
         this.validateCredentials();
         const tlsOptions = this.buildTLSOptions();
-        let lastErr;
-        for (let attempt = 0; attempt <= this.wakeRetryAttempts; attempt++) {
-            if (this.closed) {
-                throw new LunaDBConnectionError("Client is closed");
-            }
-            if (opts?.signal?.aborted) {
-                throw createAbortError(opts.signal);
-            }
-            const conn = new LunaDBConnection();
-            this.inFlightDials.add(conn);
-            try {
-                await conn.connect(tlsOptions, this.username, this.password, this.connectTimeoutMs, () => {
-                    // Invoked asynchronously or synchronously when socket closes.
-                    this.onSocketClosed(conn);
-                }, opts, {
-                    token: this.token || undefined,
-                    database: this.targetDatabase || undefined,
-                });
-            }
-            catch (err) {
-                this.inFlightDials.delete(conn);
-                lastErr = err;
-                if (err instanceof LunaDBError &&
-                    err.code === ERR_ENDPOINT_WAKING &&
-                    attempt < this.wakeRetryAttempts &&
-                    !this.closed) {
-                    await sleepWithSignal(100, attempt, opts?.signal);
-                    continue;
+        const reservation = { conn: null };
+        this.inFlightDials.add(reservation);
+        let succeeded = false;
+        try {
+            let lastErr;
+            for (let attempt = 0; attempt <= this.wakeRetryAttempts; attempt++) {
+                if (this.closed) {
+                    throw new LunaDBConnectionError("Client is closed");
                 }
-                this.drainWaiters();
-                throw err instanceof Error
-                    ? err
-                    : new LunaDBConnectionError(String(err));
+                if (opts?.signal?.aborted) {
+                    throw createAbortError(opts.signal);
+                }
+                const conn = new LunaDBConnection();
+                reservation.conn = conn;
+                try {
+                    await conn.connect(tlsOptions, this.username, this.password, this.connectTimeoutMs, () => {
+                        // Invoked asynchronously or synchronously when socket closes.
+                        this.onSocketClosed(conn);
+                    }, opts, {
+                        token: this.token || undefined,
+                        database: this.targetDatabase || undefined,
+                    });
+                }
+                catch (err) {
+                    if (reservation.conn === conn) {
+                        reservation.conn = null;
+                    }
+                    lastErr = err;
+                    if (err instanceof LunaDBError &&
+                        err.code === ERR_ENDPOINT_WAKING &&
+                        attempt < this.wakeRetryAttempts &&
+                        !this.closed) {
+                        await sleepWithSignal(100, attempt, opts?.signal);
+                        continue;
+                    }
+                    throw err instanceof Error
+                        ? err
+                        : new LunaDBConnectionError(String(err));
+                }
+                reservation.conn = null;
+                if (this.closed) {
+                    conn.close(new LunaDBConnectionError("Client closed"));
+                    throw new LunaDBConnectionError("Client closed");
+                }
+                if (conn.negotiatedServerInfo) {
+                    this.negotiatedServerInfo = conn.negotiatedServerInfo;
+                }
+                this.allConnections.add(conn);
+                succeeded = true;
+                this.authenticated = true;
+                this.authedUser = conn.authenticatedUser;
+                return conn;
             }
-            finally {
-                this.inFlightDials.delete(conn);
-            }
-            if (this.closed) {
-                conn.close(new LunaDBConnectionError("Client closed"));
-                throw new LunaDBConnectionError("Client closed");
-            }
-            if (conn.negotiatedServerInfo) {
-                this.negotiatedServerInfo = conn.negotiatedServerInfo;
-            }
-            this.allConnections.add(conn);
-            this.authenticated = true;
-            this.authedUser = conn.authenticatedUser;
-            return conn;
+            throw lastErr instanceof Error
+                ? lastErr
+                : new LunaDBConnectionError(String(lastErr));
         }
-        throw lastErr instanceof Error
-            ? lastErr
-            : new LunaDBConnectionError(String(lastErr));
+        finally {
+            this.inFlightDials.delete(reservation);
+            if (!succeeded && !this.closed) {
+                this.drainWaiters();
+            }
+        }
     }
     onSocketClosed(conn) {
         const removedAll = this.allConnections.delete(conn);
@@ -1659,6 +1707,7 @@ export class LunaDBClient {
         }
         this.drainWaiters();
     }
+    /** @internal */
     evictIdleUpTo(cutoffMs) {
         if (this.closed || this.idlePool.length === 0)
             return;
@@ -1721,11 +1770,15 @@ export class LunaDBClient {
                 throw err;
             }
         }
-        if (serverWillCloseConnection(res.status, res.message)) {
+        if (serverWillCloseConnection(res.status, res.message, res.data)) {
             if (res.status === STATUS_UNAUTHORIZED) {
                 this.markUnauthenticated();
             }
+            const evictPool = isPoolGenerationEvictionCode(extractStructuredErrorCode(res.status, res.data));
             this.discardConnection(conn);
+            if (evictPool) {
+                this.evictIdleUpTo(Date.now());
+            }
             throw parseServerError(res.status, res.message, res.data);
         }
         // Release healthy connection BEFORE invoking parser(res) or throwing logical errors,
@@ -1741,7 +1794,6 @@ export class LunaDBClient {
     // TRANSACTIONS
     // =========================================================================
     async begin(opts) {
-        const conn = await this.acquire(opts);
         let frame = FRAME_BEGIN;
         if (opts &&
             (opts.readOnly !== undefined ||
@@ -1758,6 +1810,7 @@ export class LunaDBClient {
             }
             frame = buildFrame(CMD_BEGIN_EX, bytesArg(this.serializeBSON(txOptsDoc), "tx_options"));
         }
+        let { conn, reusedIdle } = await this.acquireWithState(opts);
         let res;
         try {
             res = await conn.sendFrame(frame, {
@@ -1766,15 +1819,39 @@ export class LunaDBClient {
             });
         }
         catch (err) {
+            const failedAt = conn.lastUsedAt;
             this.discardConnection(conn);
-            throw err;
+            if (reusedIdle &&
+                err instanceof LunaDBConnectionError &&
+                !this.closed &&
+                !opts?.signal?.aborted) {
+                this.evictIdleUpTo(failedAt);
+                ({ conn } = await this.acquireWithState(opts));
+                try {
+                    res = await conn.sendFrame(frame, {
+                        timeoutMs: opts?.timeoutMs ?? this.defaultRequestTimeoutMs,
+                        signal: opts?.signal,
+                    });
+                }
+                catch (err2) {
+                    this.discardConnection(conn);
+                    throw err2;
+                }
+            }
+            else {
+                throw err;
+            }
         }
         if (res.status !== STATUS_OK) {
-            if (serverWillCloseConnection(res.status, res.message)) {
+            if (serverWillCloseConnection(res.status, res.message, res.data)) {
                 if (res.status === STATUS_UNAUTHORIZED) {
                     this.markUnauthenticated();
                 }
+                const evictPool = isPoolGenerationEvictionCode(extractStructuredErrorCode(res.status, res.data));
                 this.discardConnection(conn);
+                if (evictPool) {
+                    this.evictIdleUpTo(Date.now());
+                }
             }
             else {
                 this.release(conn);

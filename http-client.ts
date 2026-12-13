@@ -59,6 +59,12 @@ export interface HttpTokenResult {
   expiresAt: string;
 }
 
+export interface HttpAnalyzeResult {
+  collection: string;
+  analyzedIndexes: number;
+  estimatedDocCount: number;
+}
+
 export class LunaDBHttpError extends Error {
   public readonly httpStatus: number;
   public readonly code: string;
@@ -214,6 +220,7 @@ export class LunaDBHttpClient {
       Math.floor(opts?.maxWakeRetries ?? this.defaultMaxWakeRetries),
     );
     const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
+    let reauthed = false;
 
     for (let attempt = 0; attempt <= maxWakeRetries; attempt++) {
       if (opts?.signal?.aborted) {
@@ -226,6 +233,8 @@ export class LunaDBHttpClient {
       if (serializedBody !== undefined) {
         headers["Content-Type"] = "application/json";
       }
+      const usedBearer = requireAuth && Boolean(this.bearerToken);
+      const sentToken = this.bearerToken;
       if (requireAuth) {
         headers["Authorization"] = this.buildAuthHeader();
       }
@@ -280,6 +289,22 @@ export class LunaDBHttpClient {
             Boolean(parsed.retryable),
             parsed.details && typeof parsed.details === "object" ? parsed.details : undefined,
           );
+          if (
+            requireAuth &&
+            usedBearer &&
+            !reauthed &&
+            resp.status === 401 &&
+            httpErr.code === ERR_AUTH_INVALID &&
+            Boolean(this.username && this.password)
+          ) {
+            reauthed = true;
+            if (this.bearerToken === sentToken) {
+              this.bearerToken = null;
+            }
+            await this.authenticate(this.tokenTtlSeconds, opts);
+            attempt--;
+            continue;
+          }
           if (httpErr.code === ERR_ENDPOINT_WAKING && attempt < maxWakeRetries) {
             const remaining = deadlineMs > 0 ? deadlineMs - Date.now() : 2_000;
             if (remaining > 20) {
@@ -455,8 +480,26 @@ export class LunaDBHttpClient {
   public async collectionAnalyze(
     collection: string,
     opts?: HttpOperationOptions,
-  ): Promise<{ analyzed_indexes: number }> {
-    return this.requestJson("/v1/rpc", "POST", { op: "analyze", collection }, true, opts);
+  ): Promise<HttpAnalyzeResult> {
+    const raw = await this.requestJson<Record<string, any>>(
+      "/v1/rpc",
+      "POST",
+      { op: "analyze", collection },
+      true,
+      opts,
+    );
+    return {
+      collection:
+        typeof raw.collection === "string" && raw.collection.length > 0
+          ? raw.collection
+          : collection,
+      analyzedIndexes: Number(
+        raw.analyzedIndexes ?? raw.analyzed_indexes ?? 0,
+      ),
+      estimatedDocCount: Number(
+        raw.estimatedDocCount ?? raw.estimated_doc_count ?? 0,
+      ),
+    };
   }
 }
 

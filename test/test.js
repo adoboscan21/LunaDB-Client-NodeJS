@@ -572,7 +572,9 @@ async function main() {
           assert.strictEqual(page.results.length, 1);
 
           const an = await httpClient.collectionAnalyze(edgeCol);
-          assert.ok(an.analyzed_indexes >= 1);
+          assert.strictEqual(an.collection, edgeCol);
+          assert.ok(an.analyzedIndexes >= 1);
+          assert.ok(an.estimatedDocCount >= 1);
 
           await httpClient.collectionItemDelete(edgeCol, "e1");
           const miss = await httpClient.collectionItemGet(edgeCol, "e1");
