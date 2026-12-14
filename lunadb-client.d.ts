@@ -30,6 +30,8 @@ export declare const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
 export declare const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export declare const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export declare const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
+export declare const ERR_REPLICA_LAG_EXCEEDED = "ERR_REPLICA_LAG_EXCEEDED";
+export type ReadPreference = "primary" | "secondaryPreferred";
 export type ChangeOperationType = "insert" | "update" | "delete" | "collection_drop";
 export interface UpdateDescription {
     updated_fields?: Record<string, any>;
@@ -93,6 +95,7 @@ export declare class LunaDBError extends Error {
     isFencedPrimary(): boolean;
     isMVCCConflict(): boolean;
     isUniqueViolation(): boolean;
+    isReplicaLagExceeded(): boolean;
 }
 /** Network, socket, TLS, or closed-client/transaction transport error. */
 export declare class LunaDBConnectionError extends Error {
@@ -209,6 +212,8 @@ export interface Query {
     after_cursor?: string;
     max_time_ms?: number;
     allow_disk_use?: boolean;
+    min_lsn?: number;
+    read_preference?: ReadPreference;
 }
 export interface QueryPageResult<T = any> {
     results: T;
@@ -293,6 +298,8 @@ export type PermissionsMap = Record<string, "read" | "write">;
 export interface OperationOptions {
     timeoutMs?: number;
     signal?: AbortSignal;
+    readPreference?: ReadPreference;
+    minLsn?: number;
 }
 export interface LunaDBClientOptions {
     host: string;
@@ -314,6 +321,7 @@ export interface LunaDBClientOptions {
     connectTimeoutMs?: number;
     requestTimeoutMs?: number;
     acquireTimeoutMs?: number;
+    readPreference?: ReadPreference;
     bsonSerializeOptions?: SerializeOptions;
     bsonDeserializeOptions?: DeserializeOptions;
 }
@@ -402,6 +410,8 @@ export declare class LunaDBClient {
     private authenticated;
     private authedUser;
     private negotiatedServerInfo;
+    private defaultReadPreference;
+    private lastSeenWriteLsn;
     private readonly allConnections;
     private readonly inFlightDials;
     private readonly idlePool;
@@ -412,6 +422,10 @@ export declare class LunaDBClient {
     /** Creates a `LunaDBClient` from a `lunadb://` or `lunadbs://` connection URI with optional overrides. */
     static fromURI(uri: string, overrides?: Partial<LunaDBClientOptions>): LunaDBClient;
     get database(): string;
+    sessionLsn(): number;
+    observeLsn(lsn: number): void;
+    get readPreference(): ReadPreference;
+    setReadPreference(pref: ReadPreference): void;
     get isAuthenticatedSession(): boolean;
     get authenticatedUser(): string | null;
     get serverInfo(): ServerInfo | null;

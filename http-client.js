@@ -22,6 +22,7 @@ export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
 export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
+export const ERR_REPLICA_LAG_EXCEEDED = "ERR_REPLICA_LAG_EXCEEDED";
 export class LunaDBHttpError extends Error {
     httpStatus;
     code;
@@ -55,6 +56,9 @@ export class LunaDBHttpError extends Error {
     }
     isUniqueViolation() {
         return this.code === ERR_UNIQUE_VIOLATION;
+    }
+    isReplicaLagExceeded() {
+        return this.code === ERR_REPLICA_LAG_EXCEEDED;
     }
 }
 function encodeBase64Utf8(str) {
@@ -104,6 +108,8 @@ export class LunaDBHttpClient {
     defaultMaxWakeRetries;
     fetchImpl;
     bearerToken;
+    defaultReadPreference;
+    lastSeenWriteLsn = 0;
     constructor(options) {
         if (!options?.baseUrl) {
             throw new Error("LunaDBHttpClient requires a non-empty baseUrl");
@@ -115,10 +121,26 @@ export class LunaDBHttpClient {
         this.tokenTtlSeconds = options.tokenTtlSeconds ?? 300;
         this.defaultTimeoutMs = options.defaultTimeoutMs ?? 15_000;
         this.defaultMaxWakeRetries = Math.max(0, Math.floor(options.maxWakeRetries ?? 2));
+        this.defaultReadPreference =
+            options.readPreference === "secondaryPreferred" ? "secondaryPreferred" : "primary";
         this.fetchImpl = options.fetch ?? globalThis.fetch;
         if (typeof this.fetchImpl !== "function") {
             throw new Error("No standard fetch implementation available in this runtime");
         }
+    }
+    sessionLsn() {
+        return this.lastSeenWriteLsn;
+    }
+    observeLsn(lsn) {
+        if (Number.isFinite(lsn) && lsn > this.lastSeenWriteLsn) {
+            this.lastSeenWriteLsn = Math.floor(lsn);
+        }
+    }
+    get readPreference() {
+        return this.defaultReadPreference;
+    }
+    setReadPreference(pref) {
+        this.defaultReadPreference = pref === "secondaryPreferred" ? "secondaryPreferred" : "primary";
     }
     get token() {
         return this.bearerToken;
@@ -156,6 +178,23 @@ export class LunaDBHttpClient {
             if (requireAuth) {
                 headers["Authorization"] = this.buildAuthHeader();
             }
+            const isReadReq = path === "/v1/query" ||
+                (path === "/v1/rpc" && (body?.op === "get" || body?.op === "query"));
+            if (isReadReq) {
+                const qObj = body?.query;
+                const effPref = opts?.readPreference ??
+                    (qObj?.read_preference === "secondaryPreferred" ? "secondaryPreferred" : undefined) ??
+                    this.defaultReadPreference;
+                const effMin = opts?.minLsn ??
+                    (typeof qObj?.min_lsn === "number" ? qObj.min_lsn : undefined) ??
+                    (effPref === "secondaryPreferred" ? this.lastSeenWriteLsn : 0);
+                if (effPref === "secondaryPreferred") {
+                    headers["X-LunaDB-Read-Preference"] = "secondaryPreferred";
+                }
+                if (effMin > 0) {
+                    headers["X-LunaDB-Min-LSN"] = String(Math.floor(effMin));
+                }
+            }
             let attemptTimeoutMs = 0;
             if (deadlineMs > 0) {
                 attemptTimeoutMs = deadlineMs - Date.now();
@@ -181,7 +220,17 @@ export class LunaDBHttpClient {
                     body: serializedBody,
                     signal: ac.signal,
                 });
+                const lsnHdr = resp.headers?.get?.("x-lunadb-lsn");
+                if (lsnHdr) {
+                    const parsedLsn = Number(lsnHdr);
+                    if (Number.isFinite(parsedLsn) && parsedLsn > 0) {
+                        this.observeLsn(parsedLsn);
+                    }
+                }
                 const parsed = (await resp.json().catch(() => ({})));
+                if (typeof parsed.commit_lsn === "number" && parsed.commit_lsn > 0) {
+                    this.observeLsn(parsed.commit_lsn);
+                }
                 if (!resp.ok || parsed.ok === false) {
                     const httpErr = new LunaDBHttpError(resp.status, typeof parsed.code === "string" ? parsed.code : "ERR_HTTP", typeof parsed.error === "string" ? parsed.error : resp.statusText, Boolean(parsed.retryable), parsed.details && typeof parsed.details === "object" ? parsed.details : undefined);
                     if (requireAuth &&

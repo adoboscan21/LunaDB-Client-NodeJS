@@ -22,6 +22,8 @@ export declare const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
 export declare const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export declare const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export declare const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
+export declare const ERR_REPLICA_LAG_EXCEEDED = "ERR_REPLICA_LAG_EXCEEDED";
+export type HttpReadPreference = "primary" | "secondaryPreferred";
 export type HttpChangeOperationType = "insert" | "update" | "delete" | "collection_drop";
 export interface HttpUpdateDescription {
     updated_fields?: Record<string, any>;
@@ -73,11 +75,15 @@ export interface LunaDBHttpClientOptions {
     maxWakeRetries?: number;
     /** Custom fetch implementation (defaults to globalThis.fetch). */
     fetch?: typeof globalThis.fetch;
+    /** Default causal read routing preference ("primary" default; "secondaryPreferred" enables causal replica reads). */
+    readPreference?: HttpReadPreference;
 }
 export interface HttpOperationOptions {
     timeoutMs?: number;
     signal?: AbortSignal;
     maxWakeRetries?: number;
+    readPreference?: HttpReadPreference;
+    minLsn?: number;
 }
 export interface HttpTextSearchClause {
     query: string;
@@ -153,6 +159,8 @@ export interface HttpQuery {
     after_cursor?: string;
     max_time_ms?: number;
     allow_disk_use?: boolean;
+    min_lsn?: number;
+    read_preference?: HttpReadPreference;
 }
 export interface HttpQueryPageResult<T = any> {
     results: T;
@@ -214,6 +222,7 @@ export declare class LunaDBHttpError extends Error {
     isFencedPrimary(): boolean;
     isMVCCConflict(): boolean;
     isUniqueViolation(): boolean;
+    isReplicaLagExceeded(): boolean;
 }
 export declare class LunaDBHttpClient {
     private readonly baseUrl;
@@ -224,7 +233,13 @@ export declare class LunaDBHttpClient {
     private readonly defaultMaxWakeRetries;
     private readonly fetchImpl;
     private bearerToken;
+    private defaultReadPreference;
+    private lastSeenWriteLsn;
     constructor(options: LunaDBHttpClientOptions);
+    sessionLsn(): number;
+    observeLsn(lsn: number): void;
+    get readPreference(): HttpReadPreference;
+    setReadPreference(pref: HttpReadPreference): void;
     get token(): string | null;
     setToken(token: string | null): void;
     private buildAuthHeader;

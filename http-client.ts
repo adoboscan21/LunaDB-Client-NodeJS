@@ -23,6 +23,9 @@ export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
 export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
+export const ERR_REPLICA_LAG_EXCEEDED = "ERR_REPLICA_LAG_EXCEEDED";
+
+export type HttpReadPreference = "primary" | "secondaryPreferred";
 
 export type HttpChangeOperationType =
   | "insert"
@@ -85,12 +88,16 @@ export interface LunaDBHttpClientOptions {
   maxWakeRetries?: number;
   /** Custom fetch implementation (defaults to globalThis.fetch). */
   fetch?: typeof globalThis.fetch;
+  /** Default causal read routing preference ("primary" default; "secondaryPreferred" enables causal replica reads). */
+  readPreference?: HttpReadPreference;
 }
 
 export interface HttpOperationOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   maxWakeRetries?: number;
+  readPreference?: HttpReadPreference;
+  minLsn?: number;
 }
 
 export interface HttpTextSearchClause {
@@ -161,6 +168,8 @@ export interface HttpQuery {
   after_cursor?: string;
   max_time_ms?: number;
   allow_disk_use?: boolean;
+  min_lsn?: number;
+  read_preference?: HttpReadPreference;
 }
 
 export interface HttpQueryPageResult<T = any> {
@@ -260,6 +269,10 @@ export class LunaDBHttpError extends Error {
   public isUniqueViolation(): boolean {
     return this.code === ERR_UNIQUE_VIOLATION;
   }
+
+  public isReplicaLagExceeded(): boolean {
+    return this.code === ERR_REPLICA_LAG_EXCEEDED;
+  }
 }
 
 function encodeBase64Utf8(str: string): string {
@@ -317,6 +330,8 @@ export class LunaDBHttpClient {
   private readonly defaultMaxWakeRetries: number;
   private readonly fetchImpl: typeof globalThis.fetch;
   private bearerToken: string | null;
+  private defaultReadPreference: HttpReadPreference;
+  private lastSeenWriteLsn = 0;
 
   constructor(options: LunaDBHttpClientOptions) {
     if (!options?.baseUrl) {
@@ -329,10 +344,30 @@ export class LunaDBHttpClient {
     this.tokenTtlSeconds = options.tokenTtlSeconds ?? 300;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 15_000;
     this.defaultMaxWakeRetries = Math.max(0, Math.floor(options.maxWakeRetries ?? 2));
+    this.defaultReadPreference =
+      options.readPreference === "secondaryPreferred" ? "secondaryPreferred" : "primary";
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     if (typeof this.fetchImpl !== "function") {
       throw new Error("No standard fetch implementation available in this runtime");
     }
+  }
+
+  public sessionLsn(): number {
+    return this.lastSeenWriteLsn;
+  }
+
+  public observeLsn(lsn: number): void {
+    if (Number.isFinite(lsn) && lsn > this.lastSeenWriteLsn) {
+      this.lastSeenWriteLsn = Math.floor(lsn);
+    }
+  }
+
+  public get readPreference(): HttpReadPreference {
+    return this.defaultReadPreference;
+  }
+
+  public setReadPreference(pref: HttpReadPreference): void {
+    this.defaultReadPreference = pref === "secondaryPreferred" ? "secondaryPreferred" : "primary";
   }
 
   public get token(): string | null {
@@ -385,6 +420,26 @@ export class LunaDBHttpClient {
       if (requireAuth) {
         headers["Authorization"] = this.buildAuthHeader();
       }
+      const isReadReq =
+        path === "/v1/query" ||
+        (path === "/v1/rpc" && (body?.op === "get" || body?.op === "query"));
+      if (isReadReq) {
+        const qObj = body?.query as Record<string, any> | undefined;
+        const effPref: HttpReadPreference =
+          opts?.readPreference ??
+          (qObj?.read_preference === "secondaryPreferred" ? "secondaryPreferred" : undefined) ??
+          this.defaultReadPreference;
+        const effMin =
+          opts?.minLsn ??
+          (typeof qObj?.min_lsn === "number" ? qObj.min_lsn : undefined) ??
+          (effPref === "secondaryPreferred" ? this.lastSeenWriteLsn : 0);
+        if (effPref === "secondaryPreferred") {
+          headers["X-LunaDB-Read-Preference"] = "secondaryPreferred";
+        }
+        if (effMin > 0) {
+          headers["X-LunaDB-Min-LSN"] = String(Math.floor(effMin));
+        }
+      }
 
       let attemptTimeoutMs = 0;
       if (deadlineMs > 0) {
@@ -427,7 +482,17 @@ export class LunaDBHttpClient {
           signal: ac.signal,
         });
 
+        const lsnHdr = resp.headers?.get?.("x-lunadb-lsn");
+        if (lsnHdr) {
+          const parsedLsn = Number(lsnHdr);
+          if (Number.isFinite(parsedLsn) && parsedLsn > 0) {
+            this.observeLsn(parsedLsn);
+          }
+        }
         const parsed = (await resp.json().catch(() => ({}))) as Record<string, any>;
+        if (typeof parsed.commit_lsn === "number" && parsed.commit_lsn > 0) {
+          this.observeLsn(parsed.commit_lsn);
+        }
         if (!resp.ok || parsed.ok === false) {
           const httpErr = new LunaDBHttpError(
             resp.status,

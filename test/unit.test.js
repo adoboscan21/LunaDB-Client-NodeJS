@@ -2307,3 +2307,56 @@ test("Phase C (v2.2): L4 & Edge HTTP/2 Full-Text BM25 + Vector HNSW index creati
     await srv.close();
   }
 });
+
+test("Phase H (v3.0): Causal sessionLsn tracking, default primary v2.1 compat, and secondaryPreferred + X-LunaDB-Min-LSN", async () => {
+  const seenHeaders = [];
+  const edge = new LunaDBHttpClient({
+    baseUrl: "https://ep-causal.lunadb.local:8443",
+    token: "v2.causal.tok",
+    fetch: async (_url, init) => {
+      seenHeaders.push({ ...(init.headers || {}) });
+      const body = init.body ? JSON.parse(init.body) : {};
+      if (body.op === "set") {
+        return new Response(
+          JSON.stringify({ ok: true, key: "k1", commit_lsn: 314, value: { _id: "k1", n: 1 } }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", "X-LunaDB-LSN": "314" },
+          },
+        );
+      }
+      if (body.op === "get") {
+        return new Response(
+          JSON.stringify({ ok: true, found: true, value: { _id: "k1", n: 1 } }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, results: [{ _id: "k1", n: 1 }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+
+  await edge.collectionItemSet("items", { n: 1 }, "k1");
+  assert.equal(edge.sessionLsn(), 314);
+
+  // Default readPreference ("primary") omits X-LunaDB-Read-Preference for 100% v2.1 compatibility
+  await edge.collectionItemGet("items", "k1");
+  assert.equal(seenHeaders[1]["X-LunaDB-Read-Preference"], undefined);
+  assert.equal(seenHeaders[1]["X-LunaDB-Min-LSN"], undefined);
+
+  // Per-call secondaryPreferred sends X-LunaDB-Read-Preference + causal X-LunaDB-Min-LSN=314
+  await edge.collectionQuery("items", { limit: 5 }, { readPreference: "secondaryPreferred" });
+  assert.equal(seenHeaders[2]["X-LunaDB-Read-Preference"], "secondaryPreferred");
+  assert.equal(seenHeaders[2]["X-LunaDB-Min-LSN"], "314");
+
+  // Monotonic observeLsn + client-wide setReadPreference
+  edge.observeLsn(200);
+  assert.equal(edge.sessionLsn(), 314);
+  edge.observeLsn(512);
+  edge.setReadPreference("secondaryPreferred");
+  await edge.collectionItemGet("items", "k1");
+  assert.equal(seenHeaders[3]["X-LunaDB-Read-Preference"], "secondaryPreferred");
+  assert.equal(seenHeaders[3]["X-LunaDB-Min-LSN"], "512");
+});

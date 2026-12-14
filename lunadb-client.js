@@ -77,6 +77,7 @@ export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
 export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
+export const ERR_REPLICA_LAG_EXCEEDED = "ERR_REPLICA_LAG_EXCEEDED";
 export const DEFAULT_PORT = 5876;
 // --- Protocol Safety Limits matching LunaDB internal/protocol/protocol.go ---
 export const MAX_AUTH_FIELD_LEN = 1024;
@@ -186,6 +187,9 @@ export class LunaDBError extends Error {
     }
     isUniqueViolation() {
         return this.code === ERR_UNIQUE_VIOLATION;
+    }
+    isReplicaLagExceeded() {
+        return this.code === ERR_REPLICA_LAG_EXCEEDED;
     }
 }
 function parseServerError(statusCode, message, data) {
@@ -1343,6 +1347,9 @@ export class Tx {
                 // ignore non-BSON commit payload
             }
         }
+        if (commitLsn && commitLsn > 0) {
+            this.client.observeLsn(commitLsn);
+        }
         return { Message: res.message, message: res.message, commitLsn };
     }
 }
@@ -1379,6 +1386,8 @@ export class LunaDBClient {
     authenticated = false;
     authedUser = null;
     negotiatedServerInfo = null;
+    defaultReadPreference = "primary";
+    lastSeenWriteLsn = 0;
     allConnections = new Set();
     inFlightDials = new Set();
     idlePool = [];
@@ -1444,6 +1453,9 @@ export class LunaDBClient {
             deserOpts.promoteLongs = true;
         }
         this.bsonDeserializeOptions = deserOpts;
+        if (opts.readPreference === "secondaryPreferred") {
+            this.defaultReadPreference = "secondaryPreferred";
+        }
     }
     /** Creates a `LunaDBClient` from a `lunadb://` or `lunadbs://` connection URI with optional overrides. */
     static fromURI(uri, overrides) {
@@ -1452,6 +1464,20 @@ export class LunaDBClient {
     }
     get database() {
         return this.targetDatabase;
+    }
+    sessionLsn() {
+        return this.lastSeenWriteLsn;
+    }
+    observeLsn(lsn) {
+        if (Number.isFinite(lsn) && lsn > this.lastSeenWriteLsn) {
+            this.lastSeenWriteLsn = Math.floor(lsn);
+        }
+    }
+    get readPreference() {
+        return this.defaultReadPreference;
+    }
+    setReadPreference(pref) {
+        this.defaultReadPreference = pref === "secondaryPreferred" ? "secondaryPreferred" : "primary";
     }
     get isAuthenticatedSession() {
         return this.authenticated && !this.closed;
@@ -1917,6 +1943,23 @@ export class LunaDBClient {
             !(allowNotFound && res.status === STATUS_NOT_FOUND)) {
             throw parseServerError(res.status, res.message, res.data);
         }
+        if (res.status === STATUS_OK) {
+            let observedLsn = extractCommitLsnFromResponse(res.message);
+            if (!observedLsn && res.data && res.data.length >= 5) {
+                try {
+                    const parsed = this.deserializeBSON(res.data);
+                    if (parsed.commit_lsn !== undefined && Number(parsed.commit_lsn) > 0) {
+                        observedLsn = Number(parsed.commit_lsn);
+                    }
+                }
+                catch {
+                    // Non-BSON payload; ignore.
+                }
+            }
+            if (observedLsn && observedLsn > 0) {
+                this.observeLsn(observedLsn);
+            }
+        }
         return parser(res);
     }
     // =========================================================================
@@ -2149,7 +2192,19 @@ export class LunaDBClient {
     }
     /** Executes a query and returns both decoded results and optional keyset pagination nextCursor. */
     async collectionQueryPage(col, query, opts) {
-        const frame = buildStrBytesFrame(CMD_COLLECTION_QUERY, col, "collection", this.serializeBSON(query), "query");
+        const effPref = opts?.readPreference ?? query.read_preference ?? this.defaultReadPreference;
+        const wireQuery = { ...query };
+        if (effPref === "secondaryPreferred") {
+            wireQuery.read_preference = "secondaryPreferred";
+            const effMin = opts?.minLsn ?? wireQuery.min_lsn ?? this.lastSeenWriteLsn;
+            if (effMin > 0) {
+                wireQuery.min_lsn = effMin;
+            }
+        }
+        else if (opts?.minLsn && opts.minLsn > 0 && !wireQuery.min_lsn) {
+            wireQuery.min_lsn = opts.minLsn;
+        }
+        const frame = buildStrBytesFrame(CMD_COLLECTION_QUERY, col, "collection", this.serializeBSON(wireQuery), "query");
         return this.execute(frame, (r) => {
             const decoded = this.deserializeBSON(r.data);
             const results = decoded.results === null || decoded.results === undefined

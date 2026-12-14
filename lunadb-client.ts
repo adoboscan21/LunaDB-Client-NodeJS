@@ -98,6 +98,9 @@ export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
 export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
+export const ERR_REPLICA_LAG_EXCEEDED = "ERR_REPLICA_LAG_EXCEEDED";
+
+export type ReadPreference = "primary" | "secondaryPreferred";
 
 export type ChangeOperationType =
   | "insert"
@@ -280,6 +283,10 @@ export class LunaDBError extends Error {
 
   public isUniqueViolation(): boolean {
     return this.code === ERR_UNIQUE_VIOLATION;
+  }
+
+  public isReplicaLagExceeded(): boolean {
+    return this.code === ERR_REPLICA_LAG_EXCEEDED;
   }
 }
 
@@ -470,6 +477,8 @@ export interface Query {
   after_cursor?: string;
   max_time_ms?: number;
   allow_disk_use?: boolean;
+  min_lsn?: number;
+  read_preference?: ReadPreference;
 }
 
 export interface QueryPageResult<T = any> {
@@ -569,6 +578,8 @@ export type PermissionsMap = Record<string, "read" | "write">;
 export interface OperationOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
+  readPreference?: ReadPreference;
+  minLsn?: number;
 }
 
 export interface LunaDBClientOptions {
@@ -591,6 +602,7 @@ export interface LunaDBClientOptions {
   connectTimeoutMs?: number;
   requestTimeoutMs?: number;
   acquireTimeoutMs?: number;
+  readPreference?: ReadPreference;
   bsonSerializeOptions?: SerializeOptions;
   bsonDeserializeOptions?: DeserializeOptions;
 }
@@ -2019,6 +2031,9 @@ export class Tx {
         // ignore non-BSON commit payload
       }
     }
+    if (commitLsn && commitLsn > 0) {
+      this.client.observeLsn(commitLsn);
+    }
     return { Message: res.message, message: res.message, commitLsn };
   }
 }
@@ -2076,6 +2091,8 @@ export class LunaDBClient {
   private authenticated = false;
   private authedUser: string | null = null;
   private negotiatedServerInfo: ServerInfo | null = null;
+  private defaultReadPreference: ReadPreference = "primary";
+  private lastSeenWriteLsn = 0;
 
   private readonly allConnections = new Set<LunaDBConnection>();
   private readonly inFlightDials = new Set<DialReservation>();
@@ -2148,6 +2165,9 @@ export class LunaDBClient {
       deserOpts.promoteLongs = true;
     }
     this.bsonDeserializeOptions = deserOpts;
+    if (opts.readPreference === "secondaryPreferred") {
+      this.defaultReadPreference = "secondaryPreferred";
+    }
   }
 
   /** Creates a `LunaDBClient` from a `lunadb://` or `lunadbs://` connection URI with optional overrides. */
@@ -2161,6 +2181,24 @@ export class LunaDBClient {
 
   public get database(): string {
     return this.targetDatabase;
+  }
+
+  public sessionLsn(): number {
+    return this.lastSeenWriteLsn;
+  }
+
+  public observeLsn(lsn: number): void {
+    if (Number.isFinite(lsn) && lsn > this.lastSeenWriteLsn) {
+      this.lastSeenWriteLsn = Math.floor(lsn);
+    }
+  }
+
+  public get readPreference(): ReadPreference {
+    return this.defaultReadPreference;
+  }
+
+  public setReadPreference(pref: ReadPreference): void {
+    this.defaultReadPreference = pref === "secondaryPreferred" ? "secondaryPreferred" : "primary";
   }
 
   public get isAuthenticatedSession(): boolean {
@@ -2705,6 +2743,23 @@ export class LunaDBClient {
       throw parseServerError(res.status, res.message, res.data);
     }
 
+    if (res.status === STATUS_OK) {
+      let observedLsn = extractCommitLsnFromResponse(res.message);
+      if (!observedLsn && res.data && res.data.length >= 5) {
+        try {
+          const parsed = this.deserializeBSON<{ commit_lsn?: number | bigint }>(res.data);
+          if (parsed.commit_lsn !== undefined && Number(parsed.commit_lsn) > 0) {
+            observedLsn = Number(parsed.commit_lsn);
+          }
+        } catch {
+          // Non-BSON payload; ignore.
+        }
+      }
+      if (observedLsn && observedLsn > 0) {
+        this.observeLsn(observedLsn);
+      }
+    }
+
     return parser(res);
   }
 
@@ -3151,11 +3206,22 @@ export class LunaDBClient {
     query: Query,
     opts?: OperationOptions,
   ): Promise<QueryPageResult<T>> {
+    const effPref = opts?.readPreference ?? query.read_preference ?? this.defaultReadPreference;
+    const wireQuery: Query = { ...query };
+    if (effPref === "secondaryPreferred") {
+      wireQuery.read_preference = "secondaryPreferred";
+      const effMin = opts?.minLsn ?? wireQuery.min_lsn ?? this.lastSeenWriteLsn;
+      if (effMin > 0) {
+        wireQuery.min_lsn = effMin;
+      }
+    } else if (opts?.minLsn && opts.minLsn > 0 && !wireQuery.min_lsn) {
+      wireQuery.min_lsn = opts.minLsn;
+    }
     const frame = buildStrBytesFrame(
       CMD_COLLECTION_QUERY,
       col,
       "collection",
-      this.serializeBSON(query),
+      this.serializeBSON(wireQuery),
       "query",
     );
     return this.execute(
