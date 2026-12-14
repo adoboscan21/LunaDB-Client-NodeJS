@@ -93,6 +93,76 @@ export interface HttpOperationOptions {
   maxWakeRetries?: number;
 }
 
+export interface HttpTextSearchClause {
+  query: string;
+  index?: string;
+  operator?: "or" | "and";
+  phrases?: string[];
+  min_score?: number;
+}
+
+export interface HttpVectorSearchClause {
+  field?: string;
+  index?: string;
+  vector: number[];
+  k: number;
+  ef_search?: number;
+  max_distance?: number;
+}
+
+export interface HttpFullTextIndexOptions {
+  language?: "none" | "en" | "es";
+  weights?: Record<string, number>;
+  preserve_enie?: boolean;
+  k1?: number;
+  b?: number;
+}
+
+export interface HttpVectorIndexOptions {
+  dimensions: number;
+  metric: "cosine" | "dot" | "l2";
+  quantization?: "int8" | "float16" | "float32";
+  m?: number;
+  ef_construction?: number;
+}
+
+export interface HttpIndexSpec {
+  id?: number;
+  name?: string;
+  type?: "btree" | "fulltext" | "vector";
+  fields: Array<{ field: string; direction?: "asc" | "desc" }>;
+  unique?: boolean;
+  unique_nulls_distinct?: boolean;
+  partial_filter?: Record<string, any>;
+  ttl_seconds?: number;
+  include?: string[];
+  multikey?: boolean;
+  has_ci?: boolean;
+  fulltext?: HttpFullTextIndexOptions;
+  vector?: HttpVectorIndexOptions;
+  state?: string;
+}
+
+export interface HttpQuery {
+  filter?: Record<string, any>;
+  search?: HttpTextSearchClause;
+  vector_search?: HttpVectorSearchClause;
+  order_by?: Array<{ field: string; direction: "asc" | "desc" }>;
+  limit?: number;
+  offset?: number;
+  count?: boolean;
+  aggregations?: Record<string, any>;
+  group_by?: string[];
+  having?: Record<string, any>;
+  distinct?: string;
+  projection?: string[];
+  lookups?: Array<{ from: string; localField: string; foreignField: string; as: string }>;
+  explain?: boolean;
+  after_cursor?: string;
+  max_time_ms?: number;
+  allow_disk_use?: boolean;
+}
+
 export interface HttpQueryPageResult<T = any> {
   results: T;
   nextCursor: string | null;
@@ -539,7 +609,7 @@ export class LunaDBHttpClient {
 
   public async collectionQuery<T = any>(
     collection: string,
-    query: Record<string, any>,
+    query: HttpQuery | Record<string, any>,
     opts?: HttpOperationOptions,
   ): Promise<T> {
     const page = await this.collectionQueryPage<T>(collection, query, opts);
@@ -548,7 +618,7 @@ export class LunaDBHttpClient {
 
   public async collectionQueryPage<T = any>(
     collection: string,
-    query: Record<string, any>,
+    query: HttpQuery | Record<string, any>,
     opts?: HttpOperationOptions,
   ): Promise<HttpQueryPageResult<T>> {
     const res = await this.requestJson<{ results?: T; next_cursor?: string }>(
@@ -566,10 +636,10 @@ export class LunaDBHttpClient {
 
   public async collectionIndexCreateEx(
     collection: string,
-    indexSpec: Record<string, any>,
+    indexSpec: HttpIndexSpec | Record<string, any>,
     opts?: HttpOperationOptions,
-  ): Promise<Record<string, any>> {
-    const res = await this.requestJson<{ index: Record<string, any> }>(
+  ): Promise<HttpIndexSpec & Record<string, any>> {
+    const res = await this.requestJson<{ index: HttpIndexSpec & Record<string, any> }>(
       "/v1/rpc",
       "POST",
       { op: "index_create_ex", collection, index_spec: indexSpec },

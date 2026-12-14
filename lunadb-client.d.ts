@@ -176,8 +176,25 @@ export interface LookupClause {
     foreignField: string;
     as: string;
 }
+export interface TextSearchClause {
+    query: string;
+    index?: string;
+    operator?: "or" | "and";
+    phrases?: string[];
+    min_score?: number;
+}
+export interface VectorSearchClause {
+    field?: string;
+    index?: string;
+    vector: number[];
+    k: number;
+    ef_search?: number;
+    max_distance?: number;
+}
 export interface Query {
     filter?: Record<string, any>;
+    search?: TextSearchClause;
+    vector_search?: VectorSearchClause;
     order_by?: OrderByClause[];
     limit?: number;
     offset?: number;
@@ -209,9 +226,24 @@ export interface IndexFieldSpec {
     field: string;
     direction?: "asc" | "desc";
 }
+export interface FullTextIndexOptions {
+    language?: "none" | "en" | "es";
+    weights?: Record<string, number>;
+    preserve_enie?: boolean;
+    k1?: number;
+    b?: number;
+}
+export interface VectorIndexOptions {
+    dimensions: number;
+    metric: "cosine" | "dot" | "l2";
+    quantization?: "int8" | "float16" | "float32";
+    m?: number;
+    ef_construction?: number;
+}
 export interface IndexSpec {
     id?: number;
     name?: string;
+    type?: "btree" | "fulltext" | "vector";
     fields: IndexFieldSpec[];
     unique?: boolean;
     unique_nulls_distinct?: boolean;
@@ -220,6 +252,8 @@ export interface IndexSpec {
     include?: string[];
     multikey?: boolean;
     has_ci?: boolean;
+    fulltext?: FullTextIndexOptions;
+    vector?: VectorIndexOptions;
     state?: string;
 }
 export interface PropertySchema {
@@ -227,6 +261,7 @@ export interface PropertySchema {
     min?: number;
     max?: number;
     enum?: any[];
+    dimensions?: number;
 }
 export interface CollectionSchema {
     mode?: "strict" | "warn";

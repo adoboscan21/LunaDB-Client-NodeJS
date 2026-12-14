@@ -843,6 +843,7 @@ class LunaDBConnection {
                             "timelines",
                             "atomic_ops",
                             "change_streams",
+                            "hybrid_search",
                         ],
                     };
                     if (v2Opts?.database) {

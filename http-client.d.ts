@@ -79,6 +79,81 @@ export interface HttpOperationOptions {
     signal?: AbortSignal;
     maxWakeRetries?: number;
 }
+export interface HttpTextSearchClause {
+    query: string;
+    index?: string;
+    operator?: "or" | "and";
+    phrases?: string[];
+    min_score?: number;
+}
+export interface HttpVectorSearchClause {
+    field?: string;
+    index?: string;
+    vector: number[];
+    k: number;
+    ef_search?: number;
+    max_distance?: number;
+}
+export interface HttpFullTextIndexOptions {
+    language?: "none" | "en" | "es";
+    weights?: Record<string, number>;
+    preserve_enie?: boolean;
+    k1?: number;
+    b?: number;
+}
+export interface HttpVectorIndexOptions {
+    dimensions: number;
+    metric: "cosine" | "dot" | "l2";
+    quantization?: "int8" | "float16" | "float32";
+    m?: number;
+    ef_construction?: number;
+}
+export interface HttpIndexSpec {
+    id?: number;
+    name?: string;
+    type?: "btree" | "fulltext" | "vector";
+    fields: Array<{
+        field: string;
+        direction?: "asc" | "desc";
+    }>;
+    unique?: boolean;
+    unique_nulls_distinct?: boolean;
+    partial_filter?: Record<string, any>;
+    ttl_seconds?: number;
+    include?: string[];
+    multikey?: boolean;
+    has_ci?: boolean;
+    fulltext?: HttpFullTextIndexOptions;
+    vector?: HttpVectorIndexOptions;
+    state?: string;
+}
+export interface HttpQuery {
+    filter?: Record<string, any>;
+    search?: HttpTextSearchClause;
+    vector_search?: HttpVectorSearchClause;
+    order_by?: Array<{
+        field: string;
+        direction: "asc" | "desc";
+    }>;
+    limit?: number;
+    offset?: number;
+    count?: boolean;
+    aggregations?: Record<string, any>;
+    group_by?: string[];
+    having?: Record<string, any>;
+    distinct?: string;
+    projection?: string[];
+    lookups?: Array<{
+        from: string;
+        localField: string;
+        foreignField: string;
+        as: string;
+    }>;
+    explain?: boolean;
+    after_cursor?: string;
+    max_time_ms?: number;
+    allow_disk_use?: boolean;
+}
 export interface HttpQueryPageResult<T = any> {
     results: T;
     nextCursor: string | null;
@@ -171,9 +246,9 @@ export declare class LunaDBHttpClient {
     collectionItemUpdate<T = any>(collection: string, key: string, patch: HttpAtomicUpdateOperators<T> | Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
     collectionItemMutate<T = any>(collection: string, key: string, update: HttpAtomicUpdateOperators<T> | Record<string, any>, opts?: HttpMutateOptions): Promise<HttpMutateResult<T>>;
     collectionItemDelete(collection: string, key: string, opts?: HttpOperationOptions): Promise<void>;
-    collectionQuery<T = any>(collection: string, query: Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
-    collectionQueryPage<T = any>(collection: string, query: Record<string, any>, opts?: HttpOperationOptions): Promise<HttpQueryPageResult<T>>;
-    collectionIndexCreateEx(collection: string, indexSpec: Record<string, any>, opts?: HttpOperationOptions): Promise<Record<string, any>>;
+    collectionQuery<T = any>(collection: string, query: HttpQuery | Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
+    collectionQueryPage<T = any>(collection: string, query: HttpQuery | Record<string, any>, opts?: HttpOperationOptions): Promise<HttpQueryPageResult<T>>;
+    collectionIndexCreateEx(collection: string, indexSpec: HttpIndexSpec | Record<string, any>, opts?: HttpOperationOptions): Promise<HttpIndexSpec & Record<string, any>>;
     collectionSchemaSet(collection: string, schema: Record<string, any> | null, opts?: HttpOperationOptions): Promise<void>;
     collectionAnalyze(collection: string, opts?: HttpOperationOptions): Promise<HttpAnalyzeResult>;
     /**

@@ -2210,3 +2210,100 @@ test("Phase B: L4 & pure-ESM Edge HTTP/2 Change Streams (WHATWG ReadableStream, 
   reader.releaseLock();
   assert.ok(ERR_RESUME_TOKEN_EXPIRED);
 });
+
+test("Phase C (v2.2): L4 & Edge HTTP/2 Full-Text BM25 + Vector HNSW index creation and hybrid query payloads", async () => {
+  let receivedHelloCaps = [];
+  let receivedIdxSpec = null;
+  let receivedQuery = null;
+
+  const handler = async (socket, reader, cmd) => {
+    if (cmd === 28) {
+      const helloBytes = await reader.readBytes();
+      const parsed = BSON.deserialize(helloBytes);
+      receivedHelloCaps = parsed.capabilities || [];
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "HELLO_OK",
+          Buffer.from(
+            BSON.serialize({
+              protocol_version: 2,
+              server_version: "2.2.0",
+              role: "primary",
+              cluster_id: "c1",
+              term: 1,
+              capabilities: receivedHelloCaps,
+            }),
+          ),
+        ),
+      );
+      return true;
+    }
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 29) {
+      await reader.readString();
+      receivedIdxSpec = BSON.deserialize(await reader.readBytes());
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(BSON.serialize({ ...receivedIdxSpec, id: 2, state: "ready" })),
+        ),
+      );
+      return true;
+    }
+    if (cmd === 12) {
+      await reader.readString();
+      receivedQuery = BSON.deserialize(await reader.readBytes());
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(
+            BSON.serialize({
+              results: [{ _id: "doc-1", _score: 2.5, _distance: 0.04 }],
+            }),
+          ),
+        ),
+      );
+      return true;
+    }
+    return false;
+  };
+  handler._rawHello = true;
+
+  const srv = await startMockTLSServer(certs, handler);
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+  });
+
+  try {
+    const created = await client.collectionIndexCreateEx("articles", {
+      name: "idx_vec",
+      type: "vector",
+      fields: [{ field: "embedding" }],
+      vector: { dimensions: 4, metric: "cosine", quantization: "int8" },
+    });
+    assert.ok(receivedHelloCaps.includes("hybrid_search"));
+    assert.equal(receivedIdxSpec.type, "vector");
+    assert.equal(receivedIdxSpec.vector.dimensions, 4);
+    assert.equal(created.data.state, "ready");
+
+    const rows = await client.collectionQuery("articles", {
+      search: { query: "español distribuido", operator: "and" },
+      vector_search: { field: "embedding", vector: [0.9, 0.1, 0.0, 0.0], k: 5 },
+      filter: { field: "active", op: "=", value: true },
+    });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]._id, "doc-1");
+    assert.equal(receivedQuery.search.query, "español distribuido");
+    assert.equal(receivedQuery.vector_search.k, 5);
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
