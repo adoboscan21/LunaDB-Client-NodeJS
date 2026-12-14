@@ -26,6 +26,12 @@ import {
   ERR_TENANT_SUSPENDED,
   ERR_ENDPOINT_WAKING,
   ERR_FENCED_PRIMARY,
+  ERR_INVALID_UPDATE_OP,
+  ERR_INVALID_UPDATE_PATH,
+  ERR_TYPE_MISMATCH,
+  ERR_NUMERIC_OVERFLOW,
+  ERR_IMMUTABLE_FIELD,
+  STATUS_BAD_REQUEST,
   DEFAULT_PORT,
   parseLunaDBURI,
   MAX_BYTES_LEN,
@@ -1788,4 +1794,193 @@ test("R2-03: Pipelined Tx operations abort sendQueue immediately with structured
       await srv.close();
     }
   }
+});
+
+test("Phase A: L4 collectionItemMutate, Tx.collectionItemMutate, HTTP PATCH collectionItemMutate & zero node:* imports in http-client.js", async () => {
+  // 1. Verify pure-ESM http-client.js has strictly ZERO node:* imports for Edge/Workers compatibility
+  const httpClientSource = fs.readFileSync(
+    new URL("../http-client.js", import.meta.url),
+    "utf8",
+  );
+  assert.equal(
+    /from\s+["']node:|require\(["']node:/.test(httpClientSource),
+    false,
+    "http-client.js must remain 100% pure Web/Edge ESM with zero node:* imports",
+  );
+
+  // 2. L4 collectionItemMutate + Tx.collectionItemMutate + structured atomic errors
+  let seenWire = null;
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 25) {
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-atomic-1")));
+      return true;
+    }
+    if (cmd === 26) {
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK: Committed [lsn=912]",
+          Buffer.from(BSON.serialize({ commit_lsn: Long.fromNumber(912) })),
+        ),
+      );
+      return true;
+    }
+    if (cmd === 38) {
+      const col = await reader.readString();
+      const key = await reader.readString();
+      const rawReq = await reader.readBytes();
+      const reqDoc = BSON.deserialize(rawReq);
+      seenWire = { col, key, reqDoc };
+
+      if (key === "bad-type") {
+        socket.write(
+          encodeResp(
+            STATUS_BAD_REQUEST,
+            "BAD_REQUEST: ERR_TYPE_MISMATCH",
+            Buffer.from(
+              BSON.serialize({
+                code: ERR_TYPE_MISMATCH,
+                message: "$inc target field is not numeric",
+                retryable: false,
+              }),
+            ),
+          ),
+        );
+        return true;
+      }
+
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK: Mutated [lsn=640]",
+          Buffer.from(
+            BSON.serialize({
+              matched: true,
+              modified: true,
+              upserted: false,
+              exists: true,
+              key,
+              commit_lsn: Long.fromNumber(640),
+              document: { _id: key, stats: { likes: 101 }, tags: ["viral"] },
+            }),
+          ),
+        ),
+      );
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+  });
+
+  try {
+    await client.connect();
+    const res = await client.collectionItemMutate(
+      "posts",
+      "p-100",
+      { $inc: { "stats.likes": 1 }, $addToSet: { tags: "viral" } },
+      { condition: { archived: false }, upsert: true, returnDocument: "after" },
+    );
+    assert.equal(seenWire.col, "posts");
+    assert.equal(seenWire.key, "p-100");
+    assert.equal(seenWire.reqDoc.upsert, true);
+    assert.equal(seenWire.reqDoc.return_document, "after");
+    assert.equal(res.matched, true);
+    assert.equal(res.modified, true);
+    assert.equal(res.commitLsn, 640);
+    assert.deepEqual(res.value, {
+      _id: "p-100",
+      stats: { likes: 101 },
+      tags: ["viral"],
+    });
+
+    await assert.rejects(
+      () => client.collectionItemMutate("posts", "bad-type", { $inc: { title: 1 } }),
+      (err) => err instanceof LunaDBError && err.code === ERR_TYPE_MISMATCH,
+    );
+
+    const tx = await client.begin();
+    const txRes = await tx.collectionItemMutate("posts", "p-tx", {
+      $push: { comments: { $each: ["c1", "c2"], $slice: -2 } },
+    });
+    assert.equal(txRes.modified, true);
+    const commitRes = await tx.commit();
+    assert.equal(commitRes.commitLsn, 912);
+  } finally {
+    client.close();
+    await srv.close();
+  }
+
+  // 3. Pure-ESM LunaDBHttpClient.collectionItemMutate over PATCH /v1/collections/...
+  let seenHttp = null;
+  const httpClient = new LunaDBHttpClient({
+    baseUrl: "https://ep-atomic.lunadb.local:8443",
+    token: "v2.valid.token",
+    fetch: async (url, init) => {
+      seenHttp = { url, method: init.method, body: JSON.parse(init.body) };
+      if (url.endsWith("/bad-op")) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            code: ERR_INVALID_UPDATE_OP,
+            error: "unsupported operator $rename",
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          matched: true,
+          modified: true,
+          upserted: true,
+          exists: true,
+          key: "p-http-1",
+          commit_lsn: 2048,
+          value: { _id: "p-http-1", views: 5 },
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-LunaDB-LSN": "2048",
+          },
+        },
+      );
+    },
+  });
+
+  const httpRes = await httpClient.collectionItemMutate(
+    "posts",
+    "p-http-1",
+    { $inc: { views: 5 } },
+    { upsert: true, returnDocument: "after" },
+  );
+  assert.equal(seenHttp.method, "PATCH");
+  assert.equal(
+    seenHttp.url,
+    "https://ep-atomic.lunadb.local:8443/v1/collections/posts/documents/p-http-1",
+  );
+  assert.equal(seenHttp.body.upsert, true);
+  assert.equal(httpRes.upserted, true);
+  assert.equal(httpRes.commitLsn, 2048);
+  assert.deepEqual(httpRes.value, { _id: "p-http-1", views: 5 });
+
+  await assert.rejects(
+    () =>
+      httpClient.collectionItemMutate("posts", "bad-op", {
+        $rename: { a: "b" },
+      }),
+    (err) =>
+      err instanceof LunaDBHttpError && err.code === ERR_INVALID_UPDATE_OP,
+  );
+  assert.ok(ERR_INVALID_UPDATE_PATH && ERR_NUMERIC_OVERFLOW && ERR_IMMUTABLE_FIELD);
 });

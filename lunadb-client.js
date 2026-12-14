@@ -42,6 +42,8 @@ const CMD_AUTH_TOKEN = 33;
 const CMD_TOKEN_ISSUE = 34;
 const CMD_ANALYZE = 35;
 const CMD_COMPACT = 36;
+const CMD_REPL_STREAM = 37;
+const CMD_COLLECTION_ITEM_MUTATE = 38;
 // --- Server ResponseStatus Codes (1..6) ---
 export const STATUS_OK = 1;
 export const STATUS_NOT_FOUND = 2;
@@ -65,6 +67,11 @@ export const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
+export const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
+export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
+export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
+export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export const DEFAULT_PORT = 5876;
 // --- Protocol Safety Limits matching LunaDB internal/protocol/protocol.go ---
 export const MAX_AUTH_FIELD_LEN = 1024;
@@ -216,6 +223,33 @@ export class LunaDBProtocolError extends Error {
         super(message);
         this.name = "LunaDBProtocolError";
     }
+}
+function extractCommitLsnFromResponse(message, data) {
+    if (data && data.length >= 5) {
+        try {
+            const parsed = BSON.deserialize(data, { promoteLongs: true });
+            if (typeof parsed.commit_lsn === "number" && parsed.commit_lsn > 0) {
+                return parsed.commit_lsn;
+            }
+            if (typeof parsed.commit_lsn === "bigint" && parsed.commit_lsn > 0n) {
+                return Number(parsed.commit_lsn);
+            }
+        }
+        catch {
+            // ignore non-BSON payload
+        }
+    }
+    const idx = message.lastIndexOf("[lsn=");
+    if (idx >= 0) {
+        const end = message.indexOf("]", idx + 5);
+        if (end > idx + 5) {
+            const n = Number(message.slice(idx + 5, end));
+            if (Number.isFinite(n) && n > 0) {
+                return n;
+            }
+        }
+    }
+    return undefined;
 }
 function redactRawURI(raw) {
     const idx = raw.indexOf("://");
@@ -797,6 +831,7 @@ class LunaDBConnection {
                             "compact",
                             "quota_errors",
                             "timelines",
+                            "atomic_ops",
                         ],
                     };
                     if (v2Opts?.database) {
@@ -1121,7 +1156,34 @@ export class Tx {
     async collectionItemUpdate(col, key, patch, opts) {
         const frame = buildStr2BytesFrame(CMD_COLLECTION_ITEM_UPDATE, col, "collection", key, "key", this.client.serializeBSON(patch), "patch");
         const res = await this.execute(frame, opts);
-        return { Message: res.message, message: res.message };
+        return { Message: res.message, message: res.message, commitLsn: extractCommitLsnFromResponse(res.message) };
+    }
+    async collectionItemMutate(col, key, update, opts) {
+        const reqDoc = { update };
+        if (opts?.condition)
+            reqDoc.condition = opts.condition;
+        if (opts?.upsert)
+            reqDoc.upsert = true;
+        if (opts?.returnDocument)
+            reqDoc.return_document = opts.returnDocument;
+        const frame = buildStr2BytesFrame(CMD_COLLECTION_ITEM_MUTATE, col, "collection", key, "key", this.client.serializeBSON(reqDoc), "mutate_request");
+        const res = await this.execute(frame, opts);
+        const decoded = res.data.length > 0
+            ? this.client.deserializeBSON(res.data)
+            : {};
+        const lsn = decoded.commit_lsn !== undefined && Number(decoded.commit_lsn) > 0
+            ? Number(decoded.commit_lsn)
+            : extractCommitLsnFromResponse(res.message);
+        return {
+            matched: Boolean(decoded.matched),
+            modified: Boolean(decoded.modified),
+            upserted: Boolean(decoded.upserted),
+            exists: Boolean(decoded.exists),
+            key: typeof decoded.key === "string" ? decoded.key : key,
+            commitLsn: lsn,
+            value: decoded.document !== undefined ? decoded.document : null,
+            message: res.message,
+        };
     }
     async collectionItemUpdateMany(col, items, opts) {
         const frame = buildStrBytesFrame(CMD_COLLECTION_ITEM_UPDATE_MANY, col, "collection", this.client.serializeBSON({ array: items }), "items");
@@ -1179,7 +1241,19 @@ export class Tx {
         if (res.status !== STATUS_OK) {
             throw parseServerError(res.status, res.message, res.data);
         }
-        return { Message: res.message, message: res.message };
+        let commitLsn = extractCommitLsnFromResponse(res.message);
+        if (!commitLsn && res.data.length > 0) {
+            try {
+                const d = this.client.deserializeBSON(res.data);
+                if (d.commit_lsn !== undefined && Number(d.commit_lsn) > 0) {
+                    commitLsn = Number(d.commit_lsn);
+                }
+            }
+            catch {
+                // ignore non-BSON commit payload
+            }
+        }
+        return { Message: res.message, message: res.message, commitLsn };
     }
     async commit(opts) {
         if (this.closed) {
@@ -1214,7 +1288,19 @@ export class Tx {
         if (res.status !== STATUS_OK) {
             throw parseServerError(res.status, res.message, res.data);
         }
-        return { Message: res.message, message: res.message };
+        let commitLsn = extractCommitLsnFromResponse(res.message);
+        if (!commitLsn && res.data.length > 0) {
+            try {
+                const d = this.client.deserializeBSON(res.data);
+                if (d.commit_lsn !== undefined && Number(d.commit_lsn) > 0) {
+                    commitLsn = Number(d.commit_lsn);
+                }
+            }
+            catch {
+                // ignore non-BSON commit payload
+            }
+        }
+        return { Message: res.message, message: res.message, commitLsn };
     }
 }
 // --- Main Client (Connection Pool Manager) ---
@@ -1948,7 +2034,36 @@ export class LunaDBClient {
             Message: r.message,
             message: r.message,
             data: r.data.length > 0 ? this.deserializeBSON(r.data) : undefined,
+            commitLsn: extractCommitLsnFromResponse(r.message),
         }), opts);
+    }
+    async collectionItemMutate(col, key, update, opts) {
+        const reqDoc = { update };
+        if (opts?.condition)
+            reqDoc.condition = opts.condition;
+        if (opts?.upsert)
+            reqDoc.upsert = true;
+        if (opts?.returnDocument)
+            reqDoc.return_document = opts.returnDocument;
+        const frame = buildStr2BytesFrame(CMD_COLLECTION_ITEM_MUTATE, col, "collection", key, "key", this.serializeBSON(reqDoc), "mutate_request");
+        return this.execute(frame, (r) => {
+            const decoded = r.data.length > 0
+                ? this.deserializeBSON(r.data)
+                : {};
+            const lsn = decoded.commit_lsn !== undefined && Number(decoded.commit_lsn) > 0
+                ? Number(decoded.commit_lsn)
+                : extractCommitLsnFromResponse(r.message);
+            return {
+                matched: Boolean(decoded.matched),
+                modified: Boolean(decoded.modified),
+                upserted: Boolean(decoded.upserted),
+                exists: Boolean(decoded.exists),
+                key: typeof decoded.key === "string" ? decoded.key : key,
+                commitLsn: lsn,
+                value: decoded.document !== undefined ? decoded.document : null,
+                message: r.message,
+            };
+        }, opts);
     }
     async collectionItemUpdateMany(col, items, opts) {
         const frame = buildStrBytesFrame(CMD_COLLECTION_ITEM_UPDATE_MANY, col, "collection", this.serializeBSON({ array: items }), "items");

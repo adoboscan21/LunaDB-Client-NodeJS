@@ -16,6 +16,11 @@ export declare const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export declare const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export declare const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export declare const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export declare const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
+export declare const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
+export declare const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
+export declare const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
+export declare const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export interface LunaDBHttpClientOptions {
     /** Base URL of the LunaDB HTTP/2 Edge gateway (e.g. "https://ep-abc123.us-east-1.lunadb.cloud"). */
     baseUrl: string;
@@ -56,6 +61,35 @@ export interface HttpAnalyzeResult {
     collection: string;
     analyzedIndexes: number;
     estimatedDocCount: number;
+}
+export interface HttpAtomicUpdateOperators<T = Record<string, any>> {
+    $set?: Partial<T> & Record<string, any>;
+    $unset?: Record<string, 1 | true | "">;
+    $inc?: Record<string, number>;
+    $min?: Record<string, any>;
+    $max?: Record<string, any>;
+    $push?: Record<string, any | {
+        $each: any[];
+        $slice?: number;
+    }>;
+    $addToSet?: Record<string, any | {
+        $each: any[];
+    }>;
+    $pull?: Record<string, any>;
+}
+export interface HttpMutateOptions extends HttpOperationOptions {
+    condition?: Record<string, any>;
+    upsert?: boolean;
+    returnDocument?: "after" | "before" | "none";
+}
+export interface HttpMutateResult<T = any> {
+    matched: boolean;
+    modified: boolean;
+    upserted: boolean;
+    exists: boolean;
+    key: string;
+    commitLsn?: number;
+    value: T | null;
 }
 export declare class LunaDBHttpError extends Error {
     readonly httpStatus: number;
@@ -99,7 +133,8 @@ export declare class LunaDBHttpClient {
     collectionDelete(collection: string, opts?: HttpOperationOptions): Promise<void>;
     collectionItemGet<T = any>(collection: string, key: string, opts?: HttpOperationOptions): Promise<HttpGetResult<T>>;
     collectionItemSet<T = any>(collection: string, doc: T, key?: string, opts?: HttpOperationOptions): Promise<T>;
-    collectionItemUpdate<T = any>(collection: string, key: string, patch: Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
+    collectionItemUpdate<T = any>(collection: string, key: string, patch: HttpAtomicUpdateOperators<T> | Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
+    collectionItemMutate<T = any>(collection: string, key: string, update: HttpAtomicUpdateOperators<T> | Record<string, any>, opts?: HttpMutateOptions): Promise<HttpMutateResult<T>>;
     collectionItemDelete(collection: string, key: string, opts?: HttpOperationOptions): Promise<void>;
     collectionQuery<T = any>(collection: string, query: Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
     collectionQueryPage<T = any>(collection: string, query: Record<string, any>, opts?: HttpOperationOptions): Promise<HttpQueryPageResult<T>>;

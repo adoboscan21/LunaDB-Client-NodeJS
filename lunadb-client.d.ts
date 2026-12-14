@@ -24,6 +24,11 @@ export declare const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export declare const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export declare const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export declare const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export declare const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
+export declare const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
+export declare const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
+export declare const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
+export declare const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export declare const DEFAULT_PORT = 5876;
 export declare const MAX_AUTH_FIELD_LEN = 1024;
 export declare const MAX_TOKEN_FIELD_LEN = 4096;
@@ -86,6 +91,42 @@ export interface MutationResult<T = any> {
     data?: T;
     /** Failed keys returned by collectionItemUpdateMany when partial failures occur. */
     failedKeys?: string[];
+    /** Durable replication LSN assigned by the server when negotiated. */
+    commitLsn?: number;
+}
+/** Typed MongoDB-compatible in-place atomic update operators supported by LunaDB v2.2+. */
+export interface AtomicUpdateOperators<T = Record<string, any>> {
+    $set?: Partial<T> & Record<string, any>;
+    $unset?: Record<string, 1 | true | "">;
+    $inc?: Record<string, number | Int32 | Long | Double>;
+    $min?: Record<string, any>;
+    $max?: Record<string, any>;
+    $push?: Record<string, any | {
+        $each: any[];
+        $slice?: number;
+    }>;
+    $addToSet?: Record<string, any | {
+        $each: any[];
+    }>;
+    $pull?: Record<string, any>;
+}
+export interface MutateOptions extends OperationOptions {
+    /** Optional precondition evaluated atomically before mutating (supports LunaDB filter AST or field/$op shorthand). */
+    condition?: Record<string, any>;
+    /** When true, inserts a new document if the target key does not exist (and condition passes). */
+    upsert?: boolean;
+    /** Controls which document image is returned ("after" default, "before", or "none"). */
+    returnDocument?: "after" | "before" | "none";
+}
+export interface MutateResult<T = any> {
+    matched: boolean;
+    modified: boolean;
+    upserted: boolean;
+    exists: boolean;
+    key: string;
+    commitLsn?: number;
+    value: T | null;
+    message: string;
 }
 export interface OrderByClause {
     field: string;
@@ -252,7 +293,8 @@ export declare class Tx {
     collectionItemGet<T = any>(col: string, key: string, opts?: OperationOptions): Promise<GetResult<T>>;
     collectionItemSet<T = any>(col: string, value: T, key?: string, opts?: OperationOptions): Promise<MutationResult<T>>;
     collectionItemSetMany<T extends Record<string, any> = any>(col: string, items: T[], opts?: OperationOptions): Promise<MutationResult>;
-    collectionItemUpdate<T = any>(col: string, key: string, patch: Partial<T> | Record<string, any>, opts?: OperationOptions): Promise<MutationResult>;
+    collectionItemUpdate<T = any>(col: string, key: string, patch: Partial<T> | AtomicUpdateOperators<T> | Record<string, any>, opts?: OperationOptions): Promise<MutationResult>;
+    collectionItemMutate<T = any>(col: string, key: string, update: AtomicUpdateOperators<T> | Partial<T> | Record<string, any>, opts?: MutateOptions): Promise<MutateResult<T>>;
     collectionItemUpdateMany<T = any>(col: string, items: Array<{
         _id: string;
         patch: Partial<T> | Record<string, any>;
@@ -340,7 +382,8 @@ export declare class LunaDBClient {
     collectionIndexList(col: string, opts?: OperationOptions): Promise<string[]>;
     collectionItemSet<T = any>(col: string, value: T, key?: string, opts?: OperationOptions): Promise<T>;
     collectionItemSetMany<T extends Record<string, any> = any>(col: string, items: T[], opts?: OperationOptions): Promise<MutationResult>;
-    collectionItemUpdate<T = any>(col: string, key: string, patch: Partial<T> | Record<string, any>, opts?: OperationOptions): Promise<MutationResult<T>>;
+    collectionItemUpdate<T = any>(col: string, key: string, patch: Partial<T> | AtomicUpdateOperators<T> | Record<string, any>, opts?: OperationOptions): Promise<MutationResult<T>>;
+    collectionItemMutate<T = any>(col: string, key: string, update: AtomicUpdateOperators<T> | Partial<T> | Record<string, any>, opts?: MutateOptions): Promise<MutateResult<T>>;
     collectionItemUpdateMany<T = any>(col: string, items: Array<{
         _id: string;
         patch: Partial<T> | Record<string, any>;

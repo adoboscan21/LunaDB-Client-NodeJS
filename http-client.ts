@@ -17,6 +17,11 @@ export const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
+export const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
+export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
+export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
+export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 
 export interface LunaDBHttpClientOptions {
   /** Base URL of the LunaDB HTTP/2 Edge gateway (e.g. "https://ep-abc123.us-east-1.lunadb.cloud"). */
@@ -63,6 +68,33 @@ export interface HttpAnalyzeResult {
   collection: string;
   analyzedIndexes: number;
   estimatedDocCount: number;
+}
+
+export interface HttpAtomicUpdateOperators<T = Record<string, any>> {
+  $set?: Partial<T> & Record<string, any>;
+  $unset?: Record<string, 1 | true | "">;
+  $inc?: Record<string, number>;
+  $min?: Record<string, any>;
+  $max?: Record<string, any>;
+  $push?: Record<string, any | { $each: any[]; $slice?: number }>;
+  $addToSet?: Record<string, any | { $each: any[] }>;
+  $pull?: Record<string, any>;
+}
+
+export interface HttpMutateOptions extends HttpOperationOptions {
+  condition?: Record<string, any>;
+  upsert?: boolean;
+  returnDocument?: "after" | "before" | "none";
+}
+
+export interface HttpMutateResult<T = any> {
+  matched: boolean;
+  modified: boolean;
+  upserted: boolean;
+  exists: boolean;
+  key: string;
+  commitLsn?: number;
+  value: T | null;
 }
 
 export class LunaDBHttpError extends Error {
@@ -208,7 +240,7 @@ export class LunaDBHttpClient {
 
   private async requestJson<T = any>(
     path: string,
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PATCH",
     body?: Record<string, any>,
     requireAuth: boolean = true,
     opts?: HttpOperationOptions,
@@ -406,7 +438,7 @@ export class LunaDBHttpClient {
   public async collectionItemUpdate<T = any>(
     collection: string,
     key: string,
-    patch: Record<string, any>,
+    patch: HttpAtomicUpdateOperators<T> | Record<string, any>,
     opts?: HttpOperationOptions,
   ): Promise<T> {
     const res = await this.requestJson<{ value: T }>(
@@ -417,6 +449,39 @@ export class LunaDBHttpClient {
       opts,
     );
     return res.value;
+  }
+
+  public async collectionItemMutate<T = any>(
+    collection: string,
+    key: string,
+    update: HttpAtomicUpdateOperators<T> | Record<string, any>,
+    opts?: HttpMutateOptions,
+  ): Promise<HttpMutateResult<T>> {
+    const body: Record<string, any> = { update };
+    if (opts?.condition) body.condition = opts.condition;
+    if (opts?.upsert) body.upsert = true;
+    if (opts?.returnDocument) body.return_document = opts.returnDocument;
+    const basePath = `/v1/collections/${encodeURIComponent(collection)}/documents`;
+    const path = key ? `${basePath}/${encodeURIComponent(key)}` : basePath;
+    const res = await this.requestJson<{
+      matched?: boolean;
+      modified?: boolean;
+      upserted?: boolean;
+      exists?: boolean;
+      key?: string;
+      commit_lsn?: number;
+      value?: T | null;
+      document?: T | null;
+    }>(path, "PATCH", body, true, opts);
+    return {
+      matched: Boolean(res.matched),
+      modified: Boolean(res.modified),
+      upserted: Boolean(res.upserted),
+      exists: Boolean(res.exists),
+      key: typeof res.key === "string" ? res.key : key,
+      commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+      value: res.value ?? res.document ?? null,
+    };
   }
 
   public async collectionItemDelete(

@@ -60,6 +60,8 @@ const CMD_AUTH_TOKEN = 33;
 const CMD_TOKEN_ISSUE = 34;
 const CMD_ANALYZE = 35;
 const CMD_COMPACT = 36;
+const CMD_REPL_STREAM = 37;
+const CMD_COLLECTION_ITEM_MUTATE = 38;
 
 // --- Server ResponseStatus Codes (1..6) ---
 export const STATUS_OK = 1;
@@ -85,6 +87,11 @@ export const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
+export const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
+export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
+export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
+export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 
 export const DEFAULT_PORT = 5876;
 
@@ -300,6 +307,67 @@ export interface MutationResult<T = any> {
   data?: T;
   /** Failed keys returned by collectionItemUpdateMany when partial failures occur. */
   failedKeys?: string[];
+  /** Durable replication LSN assigned by the server when negotiated. */
+  commitLsn?: number;
+}
+
+/** Typed MongoDB-compatible in-place atomic update operators supported by LunaDB v2.2+. */
+export interface AtomicUpdateOperators<T = Record<string, any>> {
+  $set?: Partial<T> & Record<string, any>;
+  $unset?: Record<string, 1 | true | "">;
+  $inc?: Record<string, number | Int32 | Long | Double>;
+  $min?: Record<string, any>;
+  $max?: Record<string, any>;
+  $push?: Record<string, any | { $each: any[]; $slice?: number }>;
+  $addToSet?: Record<string, any | { $each: any[] }>;
+  $pull?: Record<string, any>;
+}
+
+export interface MutateOptions extends OperationOptions {
+  /** Optional precondition evaluated atomically before mutating (supports LunaDB filter AST or field/$op shorthand). */
+  condition?: Record<string, any>;
+  /** When true, inserts a new document if the target key does not exist (and condition passes). */
+  upsert?: boolean;
+  /** Controls which document image is returned ("after" default, "before", or "none"). */
+  returnDocument?: "after" | "before" | "none";
+}
+
+export interface MutateResult<T = any> {
+  matched: boolean;
+  modified: boolean;
+  upserted: boolean;
+  exists: boolean;
+  key: string;
+  commitLsn?: number;
+  value: T | null;
+  message: string;
+}
+
+function extractCommitLsnFromResponse(message: string, data?: Buffer): number | undefined {
+  if (data && data.length >= 5) {
+    try {
+      const parsed = BSON.deserialize(data, { promoteLongs: true }) as Record<string, any>;
+      if (typeof parsed.commit_lsn === "number" && parsed.commit_lsn > 0) {
+        return parsed.commit_lsn;
+      }
+      if (typeof parsed.commit_lsn === "bigint" && parsed.commit_lsn > 0n) {
+        return Number(parsed.commit_lsn);
+      }
+    } catch {
+      // ignore non-BSON payload
+    }
+  }
+  const idx = message.lastIndexOf("[lsn=");
+  if (idx >= 0) {
+    const end = message.indexOf("]", idx + 5);
+    if (end > idx + 5) {
+      const n = Number(message.slice(idx + 5, end));
+      if (Number.isFinite(n) && n > 0) {
+        return n;
+      }
+    }
+  }
+  return undefined;
 }
 
 export interface OrderByClause {
@@ -1129,6 +1197,7 @@ class LunaDBConnection {
               "compact",
               "quota_errors",
               "timelines",
+              "atomic_ops",
             ],
           };
           if (v2Opts?.database) {
@@ -1574,7 +1643,7 @@ export class Tx {
   public async collectionItemUpdate<T = any>(
     col: string,
     key: string,
-    patch: Partial<T> | Record<string, any>,
+    patch: Partial<T> | AtomicUpdateOperators<T> | Record<string, any>,
     opts?: OperationOptions,
   ): Promise<MutationResult> {
     const frame = buildStr2BytesFrame(
@@ -1587,7 +1656,54 @@ export class Tx {
       "patch",
     );
     const res = await this.execute(frame, opts);
-    return { Message: res.message, message: res.message };
+    return { Message: res.message, message: res.message, commitLsn: extractCommitLsnFromResponse(res.message) };
+  }
+
+  public async collectionItemMutate<T = any>(
+    col: string,
+    key: string,
+    update: AtomicUpdateOperators<T> | Partial<T> | Record<string, any>,
+    opts?: MutateOptions,
+  ): Promise<MutateResult<T>> {
+    const reqDoc: Record<string, any> = { update };
+    if (opts?.condition) reqDoc.condition = opts.condition;
+    if (opts?.upsert) reqDoc.upsert = true;
+    if (opts?.returnDocument) reqDoc.return_document = opts.returnDocument;
+    const frame = buildStr2BytesFrame(
+      CMD_COLLECTION_ITEM_MUTATE,
+      col,
+      "collection",
+      key,
+      "key",
+      this.client.serializeBSON(reqDoc),
+      "mutate_request",
+    );
+    const res = await this.execute(frame, opts);
+    const decoded = res.data.length > 0
+      ? this.client.deserializeBSON<{
+          matched?: boolean;
+          modified?: boolean;
+          upserted?: boolean;
+          exists?: boolean;
+          key?: string;
+          commit_lsn?: number | bigint;
+          document?: T;
+        }>(res.data)
+      : {};
+    const lsn =
+      decoded.commit_lsn !== undefined && Number(decoded.commit_lsn) > 0
+        ? Number(decoded.commit_lsn)
+        : extractCommitLsnFromResponse(res.message);
+    return {
+      matched: Boolean(decoded.matched),
+      modified: Boolean(decoded.modified),
+      upserted: Boolean(decoded.upserted),
+      exists: Boolean(decoded.exists),
+      key: typeof decoded.key === "string" ? decoded.key : key,
+      commitLsn: lsn,
+      value: decoded.document !== undefined ? decoded.document : null,
+      message: res.message,
+    };
   }
 
   public async collectionItemUpdateMany<T = any>(
@@ -1701,7 +1817,18 @@ export class Tx {
     if (res.status !== STATUS_OK) {
       throw parseServerError(res.status, res.message, res.data);
     }
-    return { Message: res.message, message: res.message };
+    let commitLsn = extractCommitLsnFromResponse(res.message);
+    if (!commitLsn && res.data.length > 0) {
+      try {
+        const d = this.client.deserializeBSON<{ commit_lsn?: number | bigint }>(res.data);
+        if (d.commit_lsn !== undefined && Number(d.commit_lsn) > 0) {
+          commitLsn = Number(d.commit_lsn);
+        }
+      } catch {
+        // ignore non-BSON commit payload
+      }
+    }
+    return { Message: res.message, message: res.message, commitLsn };
   }
 
   public async commit(opts?: OperationOptions): Promise<MutationResult> {
@@ -1741,7 +1868,18 @@ export class Tx {
     if (res.status !== STATUS_OK) {
       throw parseServerError(res.status, res.message, res.data);
     }
-    return { Message: res.message, message: res.message };
+    let commitLsn = extractCommitLsnFromResponse(res.message);
+    if (!commitLsn && res.data.length > 0) {
+      try {
+        const d = this.client.deserializeBSON<{ commit_lsn?: number | bigint }>(res.data);
+        if (d.commit_lsn !== undefined && Number(d.commit_lsn) > 0) {
+          commitLsn = Number(d.commit_lsn);
+        }
+      } catch {
+        // ignore non-BSON commit payload
+      }
+    }
+    return { Message: res.message, message: res.message, commitLsn };
   }
 }
 
@@ -2688,7 +2826,7 @@ export class LunaDBClient {
   public async collectionItemUpdate<T = any>(
     col: string,
     key: string,
-    patch: Partial<T> | Record<string, any>,
+    patch: Partial<T> | AtomicUpdateOperators<T> | Record<string, any>,
     opts?: OperationOptions,
   ): Promise<MutationResult<T>> {
     const frame = buildStr2BytesFrame(
@@ -2706,7 +2844,61 @@ export class LunaDBClient {
         Message: r.message,
         message: r.message,
         data: r.data.length > 0 ? this.deserializeBSON<T>(r.data) : undefined,
+        commitLsn: extractCommitLsnFromResponse(r.message),
       }),
+      opts,
+    );
+  }
+
+  public async collectionItemMutate<T = any>(
+    col: string,
+    key: string,
+    update: AtomicUpdateOperators<T> | Partial<T> | Record<string, any>,
+    opts?: MutateOptions,
+  ): Promise<MutateResult<T>> {
+    const reqDoc: Record<string, any> = { update };
+    if (opts?.condition) reqDoc.condition = opts.condition;
+    if (opts?.upsert) reqDoc.upsert = true;
+    if (opts?.returnDocument) reqDoc.return_document = opts.returnDocument;
+    const frame = buildStr2BytesFrame(
+      CMD_COLLECTION_ITEM_MUTATE,
+      col,
+      "collection",
+      key,
+      "key",
+      this.serializeBSON(reqDoc),
+      "mutate_request",
+    );
+    return this.execute(
+      frame,
+      (r) => {
+        const decoded =
+          r.data.length > 0
+            ? this.deserializeBSON<{
+                matched?: boolean;
+                modified?: boolean;
+                upserted?: boolean;
+                exists?: boolean;
+                key?: string;
+                commit_lsn?: number | bigint;
+                document?: T;
+              }>(r.data)
+            : {};
+        const lsn =
+          decoded.commit_lsn !== undefined && Number(decoded.commit_lsn) > 0
+            ? Number(decoded.commit_lsn)
+            : extractCommitLsnFromResponse(r.message);
+        return {
+          matched: Boolean(decoded.matched),
+          modified: Boolean(decoded.modified),
+          upserted: Boolean(decoded.upserted),
+          exists: Boolean(decoded.exists),
+          key: typeof decoded.key === "string" ? decoded.key : key,
+          commitLsn: lsn,
+          value: decoded.document !== undefined ? decoded.document : null,
+          message: r.message,
+        };
+      },
       opts,
     );
   }

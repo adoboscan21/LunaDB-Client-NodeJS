@@ -16,6 +16,11 @@ export const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
+export const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
+export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
+export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
+export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export class LunaDBHttpError extends Error {
     httpStatus;
     code;
@@ -250,6 +255,27 @@ export class LunaDBHttpClient {
     async collectionItemUpdate(collection, key, patch, opts) {
         const res = await this.requestJson("/v1/rpc", "POST", { op: "update", collection, key, patch }, true, opts);
         return res.value;
+    }
+    async collectionItemMutate(collection, key, update, opts) {
+        const body = { update };
+        if (opts?.condition)
+            body.condition = opts.condition;
+        if (opts?.upsert)
+            body.upsert = true;
+        if (opts?.returnDocument)
+            body.return_document = opts.returnDocument;
+        const basePath = `/v1/collections/${encodeURIComponent(collection)}/documents`;
+        const path = key ? `${basePath}/${encodeURIComponent(key)}` : basePath;
+        const res = await this.requestJson(path, "PATCH", body, true, opts);
+        return {
+            matched: Boolean(res.matched),
+            modified: Boolean(res.modified),
+            upserted: Boolean(res.upserted),
+            exists: Boolean(res.exists),
+            key: typeof res.key === "string" ? res.key : key,
+            commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+            value: res.value ?? res.document ?? null,
+        };
     }
     async collectionItemDelete(collection, key, opts) {
         await this.requestJson("/v1/rpc", "POST", { op: "delete", collection, key }, true, opts);
