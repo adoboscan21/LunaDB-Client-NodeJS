@@ -31,6 +31,7 @@ import {
   ERR_TYPE_MISMATCH,
   ERR_NUMERIC_OVERFLOW,
   ERR_IMMUTABLE_FIELD,
+  ERR_RESUME_TOKEN_EXPIRED,
   STATUS_BAD_REQUEST,
   DEFAULT_PORT,
   parseLunaDBURI,
@@ -1983,4 +1984,229 @@ test("Phase A: L4 collectionItemMutate, Tx.collectionItemMutate, HTTP PATCH coll
       err instanceof LunaDBHttpError && err.code === ERR_INVALID_UPDATE_OP,
   );
   assert.ok(ERR_INVALID_UPDATE_PATH && ERR_NUMERIC_OVERFLOW && ERR_IMMUTABLE_FIELD);
+});
+
+test("Phase B: L4 & pure-ESM Edge HTTP/2 Change Streams (WHATWG ReadableStream, for-await, AbortController & Last-Event-ID auto-reconnect)", async () => {
+  // 1. Re-verify http-client.js has strictly ZERO node:* imports after adding Web Streams watch()
+  const httpClientSource = fs.readFileSync(
+    new URL("../http-client.js", import.meta.url),
+    "utf8",
+  );
+  assert.equal(
+    /from\s+["']node:|require\(["']node:/.test(httpClientSource),
+    false,
+    "http-client.js must remain 100% pure Web/Edge ESM with zero node:* imports",
+  );
+
+  const encodeWatchSubFrame = (kind, doc) => {
+    const payload = Buffer.from(BSON.serialize(doc));
+    const buf = Buffer.allocUnsafe(5 + payload.length);
+    buf.writeUInt8(kind, 0);
+    buf.writeUInt32LE(payload.length, 1);
+    payload.copy(buf, 5);
+    return buf;
+  };
+
+  // 2. L4 client.watch() with coalesced StatusOk + Heartbeat + ChangeEvent + simulated failover auto-reconnect!
+  let watchDialCount = 0;
+  let seenResumeAfters = [];
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 39) {
+      watchDialCount++;
+      const rawOpts = await reader.readBytes();
+      const opts = BSON.deserialize(rawOpts);
+      seenResumeAfters.push(opts.resume_after || "");
+
+      if (watchDialCount === 1) {
+        // Coalesce handshake + heartbeat + event #1 + retryable ERR_FENCED_PRIMARY end frame in ONE single TCP write!
+        const ack = encodeResp(
+          STATUS_OK,
+          "OK: Change stream active",
+          Buffer.from(
+            BSON.serialize({
+              resume_token: "v1:mockcluster0:0000000000000001:0000000000000001:ffff",
+              term: 1,
+              lsn: 1,
+            }),
+          ),
+        );
+        const hb = encodeWatchSubFrame(2, {
+          resume_token: "v1:mockcluster0:0000000000000001:0000000000000002:ffff",
+          term: 1,
+          lsn: 2,
+        });
+        const ev1 = encodeWatchSubFrame(1, {
+          id: "v1:mockcluster0:0000000000000001:0000000000000003:0000",
+          operation_type: "insert",
+          cluster_id: "mock-cluster",
+          term: 1,
+          lsn: 3,
+          timestamp: "2026-12-14T01:00:00.000Z",
+          collection: "posts",
+          document_key: "p-1",
+          full_document: { _id: "p-1", likes: 1 },
+        });
+        const fencedEnd = encodeWatchSubFrame(3, {
+          code: ERR_FENCED_PRIMARY,
+          message: "primary lease expired",
+          retryable: true,
+          details: {
+            resume_token: "v1:mockcluster0:0000000000000001:0000000000000003:0000",
+          },
+        });
+        socket.write(Buffer.concat([ack, hb, ev1, fencedEnd]));
+        return false;
+      }
+
+      // Reconnected attempt #2 on new term=2 primary: verify resume_after was sent!
+      const ack2 = encodeResp(
+        STATUS_OK,
+        "OK: Change stream active",
+        Buffer.from(
+          BSON.serialize({
+            resume_token: opts.resume_after,
+            term: 2,
+            lsn: 3,
+          }),
+        ),
+      );
+      const ev2 = encodeWatchSubFrame(1, {
+        id: "v1:mockcluster0:0000000000000002:0000000000000004:0000",
+        operation_type: "update",
+        cluster_id: "mock-cluster",
+        term: 2,
+        lsn: 4,
+        timestamp: "2026-12-14T01:00:01.000Z",
+        collection: "posts",
+        document_key: "p-1",
+        update_description: {
+          updated_fields: { likes: 2 },
+          removed_fields: [],
+        },
+      });
+      const doneEnd = encodeWatchSubFrame(3, {
+        code: "WATCH_AWAIT_COMPLETED",
+        message: "done",
+        retryable: true,
+      });
+      socket.write(Buffer.concat([ack2, ev2, doneEnd]));
+      return false;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1, // PoolSize=1 proves watch() never starves the pool!
+  });
+
+  try {
+    await client.connect();
+    const cs = client.watch({
+      collections: ["posts"],
+      autoReconnect: true,
+      maxReconnectAttempts: 3,
+    });
+    assert.ok(cs.stream instanceof ReadableStream);
+
+    const collected = [];
+    for await (const ev of cs) {
+      collected.push(ev);
+    }
+    assert.equal(collected.length, 2);
+    assert.equal(collected[0].operation_type, "insert");
+    assert.equal(collected[1].operation_type, "update");
+    assert.equal(collected[1].term, 2);
+    assert.deepEqual(seenResumeAfters, [
+      "",
+      "v1:mockcluster0:0000000000000001:0000000000000003:0000",
+    ]);
+    assert.equal(
+      cs.lastResumeToken,
+      "v1:mockcluster0:0000000000000002:0000000000000004:0000",
+    );
+  } finally {
+    client.close();
+    await srv.close();
+  }
+
+  // 3. Pure-ESM LunaDBHttpClient.watch() over SSE with ReadableStream.getReader(), Last-Event-ID auto-reconnect & AbortController
+  let sseFetches = [];
+  const encoder = new TextEncoder();
+  const edgeClient = new LunaDBHttpClient({
+    baseUrl: "https://ep-watch.lunadb.local:8443",
+    token: "v2.edge.token",
+    fetch: async (url, init) => {
+      sseFetches.push({
+        url,
+        lastEventId: init.headers["Last-Event-ID"] || "",
+      });
+      if (sseFetches.length === 1) {
+        const body = new ReadableStream({
+          start(c) {
+            c.enqueue(
+              encoder.encode(
+                'id: v1:edgecluster0:0000000000000001:000000000000000a:0000\nevent: change\ndata: {"id":"v1:edgecluster0:0000000000000001:000000000000000a:0000","operation_type":"insert","cluster_id":"edge","term":1,"lsn":10,"timestamp":"2026-12-14T00:00:00.000Z","collection":"feed","document_key":"f1"}\n\n',
+              ),
+            );
+            c.enqueue(
+              encoder.encode(
+                'event: end\ndata: {"code":"ERR_FENCED_PRIMARY","error":"failover","retryable":true,"details":{"resume_token":"v1:edgecluster0:0000000000000001:000000000000000a:0000"}}\n\n',
+              ),
+            );
+            c.close();
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      const body2 = new ReadableStream({
+        start(c) {
+          c.enqueue(
+            encoder.encode(
+              'id: v1:edgecluster0:0000000000000002:000000000000000b:0000\nevent: change\ndata: {"id":"v1:edgecluster0:0000000000000002:000000000000000b:0000","operation_type":"delete","cluster_id":"edge","term":2,"lsn":11,"timestamp":"2026-12-14T00:00:01.000Z","collection":"feed","document_key":"f1"}\n\n',
+            ),
+          );
+        },
+      });
+      return new Response(body2, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    },
+  });
+
+  const ac = new AbortController();
+  const edgeWatch = edgeClient.watch({
+    collections: ["feed"],
+    format: "sse",
+    autoReconnect: true,
+    signal: ac.signal,
+  });
+  const reader = edgeWatch.stream.getReader();
+  const first = await reader.read();
+  assert.equal(first.done, false);
+  assert.equal(first.value.document_key, "f1");
+  assert.equal(first.value.operation_type, "insert");
+
+  const second = await reader.read();
+  assert.equal(second.done, false);
+  assert.equal(second.value.operation_type, "delete");
+  assert.equal(second.value.term, 2);
+  assert.equal(
+    sseFetches[1].lastEventId,
+    "v1:edgecluster0:0000000000000001:000000000000000a:0000",
+  );
+
+  ac.abort();
+  await assert.rejects(() => reader.read());
+  reader.releaseLock();
+  assert.ok(ERR_RESUME_TOKEN_EXPIRED);
 });

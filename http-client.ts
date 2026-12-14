@@ -22,6 +22,51 @@ export const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
 export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
 export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
+export const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
+
+export type HttpChangeOperationType =
+  | "insert"
+  | "update"
+  | "delete"
+  | "collection_drop";
+
+export interface HttpUpdateDescription {
+  updated_fields?: Record<string, any>;
+  removed_fields?: string[];
+}
+
+export interface HttpChangeEvent<T = any> {
+  id: string;
+  operation_type: HttpChangeOperationType;
+  cluster_id: string;
+  term: number;
+  lsn: number;
+  timestamp: string;
+  collection: string;
+  document_key?: string;
+  full_document?: T;
+  update_description?: HttpUpdateDescription;
+}
+
+export interface HttpWatchOptions extends HttpOperationOptions {
+  collections?: string[];
+  operations?: HttpChangeOperationType[];
+  resumeAfter?: string;
+  startAtLsn?: number;
+  fullDocument?: "default" | "always" | "omit";
+  heartbeatMs?: number;
+  maxAwaitMs?: number;
+  format?: "ndjson" | "sse";
+  autoReconnect?: boolean;
+  maxReconnectAttempts?: number;
+}
+
+export interface LunaDBEdgeChangeStream<T = any>
+  extends AsyncIterable<HttpChangeEvent<T>> {
+  readonly stream: ReadableStream<HttpChangeEvent<T>>;
+  readonly lastResumeToken: string | null;
+  close(): Promise<void>;
+}
 
 export interface LunaDBHttpClientOptions {
   /** Base URL of the LunaDB HTTP/2 Edge gateway (e.g. "https://ep-abc123.us-east-1.lunadb.cloud"). */
@@ -564,6 +609,572 @@ export class LunaDBHttpClient {
       estimatedDocCount: Number(
         raw.estimatedDocCount ?? raw.estimated_doc_count ?? 0,
       ),
+    };
+  }
+
+  /**
+   * Opens a real-time Edge HTTP/2 Change Stream (`/v1/watch` via SSE or NDJSON) using 100% pure
+   * WHATWG Web Streams (`ReadableStream<HttpChangeEvent<T>>`) + `AsyncIterable` with zero `node:*` imports.
+   */
+  public watch<T = any>(opts?: HttpWatchOptions): LunaDBEdgeChangeStream<T> {
+    const maxEventBytes = 16 * 1024 * 1024; // 16 MiB anti-OOM line cap
+    let resumeToken: string | null = opts?.resumeAfter ?? null;
+    let closedByCaller = false;
+    let activeAbort: AbortController | null = null;
+    const format = opts?.format ?? "sse";
+    const autoReconnect = Boolean(opts?.autoReconnect);
+    const maxReconnects =
+      opts?.maxReconnectAttempts ?? (autoReconnect ? 5 : 0);
+
+    const abortCurrent = () => {
+      if (activeAbort) {
+        const ac = activeAbort;
+        activeAbort = null;
+        ac.abort();
+      }
+    };
+
+    let stopWakeFn: ((err?: Error) => void) | null = null;
+    const triggerStopWake = (err?: Error) => {
+      if (stopWakeFn) {
+        const fn = stopWakeFn;
+        stopWakeFn = null;
+        fn(err);
+      }
+    };
+
+    const onExternalAbort = () => {
+      closedByCaller = true;
+      abortCurrent();
+      triggerStopWake(
+        opts?.signal ? createHttpAbortError(opts.signal) : new Error("Watch aborted"),
+      );
+    };
+    if (opts?.signal) {
+      if (opts.signal.aborted) {
+        closedByCaller = true;
+      } else {
+        opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    const cleanupExternalSignal = () => {
+      if (opts?.signal) {
+        opts.signal.removeEventListener("abort", onExternalAbort);
+      }
+    };
+
+    const sleepBackoff = async (attempt: number): Promise<void> => {
+      const base = 120 * (1 << Math.min(attempt, 5));
+      const jitter = Math.floor(Math.random() * 50);
+      if (opts?.signal?.aborted) {
+        throw opts.signal.reason instanceof Error
+          ? opts.signal.reason
+          : new Error("Watch aborted");
+      }
+      await new Promise<void>((resolve, reject) => {
+        const onAb = () => {
+          clearTimeout(t);
+          reject(
+            opts?.signal?.reason instanceof Error
+              ? opts.signal.reason
+              : new Error("Watch aborted"),
+          );
+        };
+        const t = setTimeout(() => {
+          opts?.signal?.removeEventListener("abort", onAb);
+          resolve();
+        }, base + jitter);
+        opts?.signal?.addEventListener("abort", onAb, { once: true });
+      });
+    };
+
+    const openOnce = async (): Promise<Response> => {
+      const maxWake = opts?.maxWakeRetries ?? this.defaultMaxWakeRetries;
+      let reauthed = false;
+
+      for (let wakeAttempt = 0; ; wakeAttempt++) {
+        if (closedByCaller || opts?.signal?.aborted) {
+          throw opts?.signal?.reason instanceof Error
+            ? opts.signal.reason
+            : new Error("Watch aborted");
+        }
+        const usedToken = this.token;
+        const headers: Record<string, string> = {
+          Authorization: this.buildAuthHeader(),
+          "Cache-Control": "no-cache",
+        };
+        if (resumeToken) {
+          headers["Last-Event-ID"] = resumeToken;
+        }
+
+        let url = `${this.baseUrl}/v1/watch`;
+        let method = "GET";
+        let body: string | undefined;
+
+        if (format === "ndjson") {
+          method = "POST";
+          headers["Content-Type"] = "application/json";
+          headers["Accept"] = "application/x-ndjson";
+          const payload: Record<string, any> = {};
+          if (opts?.collections?.length) payload.collections = opts.collections;
+          if (opts?.operations?.length) payload.operations = opts.operations;
+          if (resumeToken) {
+            payload.resume_after = resumeToken;
+          } else if (opts?.startAtLsn && opts.startAtLsn > 0) {
+            payload.start_at_lsn = opts.startAtLsn;
+          }
+          if (opts?.fullDocument) payload.full_document = opts.fullDocument;
+          if (opts?.heartbeatMs && opts.heartbeatMs > 0) {
+            payload.heartbeat_ms = opts.heartbeatMs;
+          }
+          if (opts?.maxAwaitMs && opts.maxAwaitMs > 0) {
+            payload.max_await_ms = opts.maxAwaitMs;
+          }
+          body = JSON.stringify(payload);
+        } else {
+          headers["Accept"] = "text/event-stream";
+          const params = new URLSearchParams();
+          if (opts?.collections?.length) {
+            params.set("collections", opts.collections.join(","));
+          }
+          if (opts?.operations?.length) {
+            params.set("operations", opts.operations.join(","));
+          }
+          if (resumeToken) {
+            params.set("resume_after", resumeToken);
+          } else if (opts?.startAtLsn && opts.startAtLsn > 0) {
+            params.set("start_at_lsn", String(opts.startAtLsn));
+          }
+          if (opts?.fullDocument) params.set("full_document", opts.fullDocument);
+          if (opts?.heartbeatMs && opts.heartbeatMs > 0) {
+            params.set("heartbeat_ms", String(opts.heartbeatMs));
+          }
+          if (opts?.maxAwaitMs && opts.maxAwaitMs > 0) {
+            params.set("max_await_ms", String(opts.maxAwaitMs));
+          }
+          const qs = params.toString();
+          if (qs) url += `?${qs}`;
+        }
+
+        const ac = new AbortController();
+        activeAbort = ac;
+
+        let resp: Response;
+        try {
+          resp = await this.fetchImpl(url, {
+            method,
+            headers,
+            body,
+            signal: ac.signal,
+          });
+        } catch (err) {
+          if (activeAbort === ac) activeAbort = null;
+          throw err;
+        }
+
+        if (resp.ok && resp.body) {
+          const hdrTok = resp.headers?.get?.("X-LunaDB-Resume-Token");
+          if (hdrTok && hdrTok.trim().length > 0) {
+            resumeToken = hdrTok.trim();
+          }
+          return resp;
+        }
+
+        if (activeAbort === ac) activeAbort = null;
+        let parsed: any = null;
+        try {
+          const txt = await resp.text();
+          parsed = txt ? JSON.parse(txt) : null;
+        } catch {
+          parsed = null;
+        }
+
+        if (
+          resp.status === 401 &&
+          usedToken &&
+          !reauthed &&
+          this.username &&
+          this.password
+        ) {
+          reauthed = true;
+          if (this.bearerToken === usedToken) this.bearerToken = null;
+          await this.authenticate(undefined, { signal: opts?.signal });
+          continue;
+        }
+
+        const httpErr = new LunaDBHttpError(
+          resp.status,
+          parsed?.code || "ERR_HTTP",
+          parsed?.error || resp.statusText || `HTTP ${resp.status}`,
+          Boolean(parsed?.retryable),
+          parsed?.details,
+        );
+
+        const isWaking =
+          httpErr.code === ERR_ENDPOINT_WAKING ||
+          ((resp.status === 202 || resp.status === 503) && httpErr.retryable);
+        if (isWaking && wakeAttempt < maxWake) {
+          await sleepBackoff(wakeAttempt);
+          continue;
+        }
+        throw httpErr;
+      }
+    };
+
+    const stream = new ReadableStream<HttpChangeEvent<T>>({
+      start: async (controller) => {
+        let reconnectAttempt = 0;
+        let finished = false;
+
+        const safeClose = () => {
+          if (finished) return;
+          finished = true;
+          cleanupExternalSignal();
+          abortCurrent();
+          try {
+            controller.close();
+          } catch {
+            // already closed
+          }
+        };
+
+        const safeError = (err: unknown) => {
+          if (finished) return;
+          finished = true;
+          cleanupExternalSignal();
+          abortCurrent();
+          try {
+            controller.error(err);
+          } catch {
+            // already errored
+          }
+        };
+
+        let wakeReadWaiter: (() => void) | null = null;
+        stopWakeFn = (err?: Error) => {
+          if (wakeReadWaiter) {
+            const w = wakeReadWaiter;
+            wakeReadWaiter = null;
+            w();
+          }
+          if (err) {
+            safeError(err);
+          } else {
+            safeClose();
+          }
+        };
+
+        while (!finished) {
+          if (closedByCaller) {
+            if (opts?.signal?.aborted) {
+              safeError(
+                opts.signal.reason instanceof Error
+                  ? opts.signal.reason
+                  : new Error("Watch aborted"),
+              );
+            } else {
+              safeClose();
+            }
+            return;
+          }
+
+          let terminalEndErr: LunaDBHttpError | null = null;
+          let awaitCompleted = false;
+
+          try {
+            const resp = await openOnce();
+            const decoder = new TextDecoder();
+            const reader = resp.body!.getReader();
+            let buffer = "";
+            let sseEvent = "message";
+            let sseId = "";
+            let sseDataLines: string[] = [];
+
+            const dispatchSSEFrame = (): boolean => {
+              if (sseId) {
+                resumeToken = sseId;
+              }
+              if (sseDataLines.length === 0) {
+                sseEvent = "message";
+                sseId = "";
+                return true;
+              }
+              const rawData = sseDataLines.join("\n");
+              const evName = sseEvent;
+              sseEvent = "message";
+              sseId = "";
+              sseDataLines = [];
+
+              if (evName === "ready" || evName === "heartbeat") {
+                reconnectAttempt = 0;
+                try {
+                  const meta = JSON.parse(rawData);
+                  if (typeof meta?.resume_token === "string" && meta.resume_token) {
+                    resumeToken = meta.resume_token;
+                  }
+                } catch {
+                  // ignore non-JSON comment/heartbeat
+                }
+                return true;
+              }
+              if (evName === "end") {
+                const endMeta = JSON.parse(rawData);
+                if (
+                  typeof endMeta?.details?.resume_token === "string" &&
+                  endMeta.details.resume_token
+                ) {
+                  resumeToken = endMeta.details.resume_token;
+                }
+                if (endMeta?.code === "WATCH_AWAIT_COMPLETED") {
+                  awaitCompleted = true;
+                  return false;
+                }
+                terminalEndErr = new LunaDBHttpError(
+                  503,
+                  endMeta?.code || "ERR_WATCH_ENDED",
+                  endMeta?.error || endMeta?.code || "Change stream ended",
+                  Boolean(endMeta?.retryable),
+                  endMeta?.details,
+                );
+                return false;
+              }
+
+              reconnectAttempt = 0;
+              const parsedEv = JSON.parse(rawData) as HttpChangeEvent<T>;
+              if (typeof parsedEv.id === "string" && parsedEv.id.length > 0) {
+                resumeToken = parsedEv.id;
+              }
+              controller.enqueue(parsedEv);
+              return true;
+            };
+
+            const dispatchNDJSONLine = (line: string): boolean => {
+              const trimmed = line.trim();
+              if (!trimmed) return true;
+              const obj = JSON.parse(trimmed);
+              if (obj && typeof obj.type === "string") {
+                if (obj.type === "ready" || obj.type === "heartbeat") {
+                  reconnectAttempt = 0;
+                  if (typeof obj.resume_token === "string" && obj.resume_token) {
+                    resumeToken = obj.resume_token;
+                  }
+                  return true;
+                }
+                if (obj.type === "end") {
+                  if (
+                    typeof obj.details?.resume_token === "string" &&
+                    obj.details.resume_token
+                  ) {
+                    resumeToken = obj.details.resume_token;
+                  }
+                  if (obj.code === "WATCH_AWAIT_COMPLETED") {
+                    awaitCompleted = true;
+                    return false;
+                  }
+                  terminalEndErr = new LunaDBHttpError(
+                    503,
+                    obj.code || "ERR_WATCH_ENDED",
+                    obj.error || obj.code || "Change stream ended",
+                    Boolean(obj.retryable),
+                    obj.details,
+                  );
+                  return false;
+                }
+              }
+              reconnectAttempt = 0;
+              const ev = obj as HttpChangeEvent<T>;
+              if (typeof ev.id === "string" && ev.id.length > 0) {
+                resumeToken = ev.id;
+              }
+              controller.enqueue(ev);
+              return true;
+            };
+
+            let keepReading = true;
+            try {
+              while (keepReading && !closedByCaller && !finished) {
+                const readResult = await new Promise<
+                  ReadableStreamReadResult<Uint8Array> | null
+                >((resolve, reject) => {
+                  if (closedByCaller || finished) {
+                    resolve(null);
+                    return;
+                  }
+                  wakeReadWaiter = () => resolve(null);
+                  reader.read().then(
+                    (res) => {
+                      if (wakeReadWaiter) wakeReadWaiter = null;
+                      resolve(res);
+                    },
+                    (err) => {
+                      if (wakeReadWaiter) wakeReadWaiter = null;
+                      reject(err);
+                    },
+                  );
+                });
+                if (!readResult) {
+                  break;
+                }
+                const { value, done } = readResult;
+                if (done) {
+                  buffer += decoder.decode();
+                  break;
+                }
+                buffer += decoder.decode(value, { stream: true });
+                if (buffer.length > maxEventBytes) {
+                  throw new LunaDBHttpError(
+                    413,
+                    "ERR_PAYLOAD_TOO_LARGE",
+                    `Watch event frame exceeded ${maxEventBytes} bytes limit`,
+                    false,
+                  );
+                }
+
+                let nlIdx: number;
+                while ((nlIdx = buffer.indexOf("\n")) !== -1) {
+                  let line = buffer.slice(0, nlIdx);
+                  buffer = buffer.slice(nlIdx + 1);
+                  if (line.endsWith("\r")) {
+                    line = line.slice(0, -1);
+                  }
+
+                  if (format === "ndjson") {
+                    if (!dispatchNDJSONLine(line)) {
+                      keepReading = false;
+                      break;
+                    }
+                  } else {
+                    if (line === "") {
+                      if (!dispatchSSEFrame()) {
+                        keepReading = false;
+                        break;
+                      }
+                    } else if (line.startsWith(":")) {
+                      continue;
+                    } else if (line.startsWith("event:")) {
+                      sseEvent = line.slice(6).trim();
+                    } else if (line.startsWith("id:")) {
+                      sseId = line.slice(3).trim();
+                    } else if (line.startsWith("data:")) {
+                      sseDataLines.push(line.slice(5).trimStart());
+                    }
+                  }
+                }
+              }
+
+              if (keepReading && !closedByCaller && buffer.trim().length > 0) {
+                if (format === "ndjson") {
+                  dispatchNDJSONLine(buffer);
+                }
+              }
+            } finally {
+              try {
+                await reader.cancel();
+              } catch {
+                // ignore
+              }
+              reader.releaseLock();
+            }
+
+            if (awaitCompleted || (closedByCaller && !opts?.signal?.aborted)) {
+              safeClose();
+              return;
+            }
+            if (terminalEndErr) {
+              const errEnd: LunaDBHttpError = terminalEndErr;
+              if (
+                autoReconnect &&
+                errEnd.retryable &&
+                reconnectAttempt < maxReconnects &&
+                !closedByCaller
+              ) {
+                await sleepBackoff(reconnectAttempt++);
+                continue;
+              }
+              safeError(errEnd);
+              return;
+            }
+            if (
+              autoReconnect &&
+              reconnectAttempt < maxReconnects &&
+              !closedByCaller
+            ) {
+              await sleepBackoff(reconnectAttempt++);
+              continue;
+            }
+            safeClose();
+            return;
+          } catch (err: any) {
+            if (closedByCaller && !opts?.signal?.aborted) {
+              safeClose();
+              return;
+            }
+            const nonRetryableLogical =
+              err instanceof LunaDBHttpError && Boolean(err.code) && !err.retryable;
+            if (
+              autoReconnect &&
+              !nonRetryableLogical &&
+              reconnectAttempt < maxReconnects &&
+              !opts?.signal?.aborted &&
+              !closedByCaller
+            ) {
+              try {
+                await sleepBackoff(reconnectAttempt++);
+                continue;
+              } catch (abErr) {
+                safeError(abErr);
+                return;
+              }
+            }
+            safeError(err);
+            return;
+          }
+        }
+      },
+      cancel: () => {
+        closedByCaller = true;
+        cleanupExternalSignal();
+        abortCurrent();
+      },
+    });
+
+    return {
+      stream,
+      get lastResumeToken() {
+        return resumeToken;
+      },
+      async close(): Promise<void> {
+        closedByCaller = true;
+        cleanupExternalSignal();
+        abortCurrent();
+        triggerStopWake();
+        try {
+          await stream.cancel();
+        } catch {
+          // ignore if locked by active reader
+        }
+      },
+      async *[Symbol.asyncIterator](): AsyncGenerator<
+        HttpChangeEvent<T>,
+        void,
+        undefined
+      > {
+        const reader = stream.getReader();
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            yield value;
+          }
+        } finally {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+          reader.releaseLock();
+        }
+      },
     };
   }
 }

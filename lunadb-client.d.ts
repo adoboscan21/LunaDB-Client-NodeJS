@@ -29,6 +29,40 @@ export declare const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
 export declare const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
 export declare const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export declare const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
+export declare const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
+export type ChangeOperationType = "insert" | "update" | "delete" | "collection_drop";
+export interface UpdateDescription {
+    updated_fields?: Record<string, any>;
+    removed_fields?: string[];
+}
+export interface ChangeEvent<T = any> {
+    id: string;
+    operation_type: ChangeOperationType;
+    cluster_id: string;
+    term: number;
+    lsn: number;
+    timestamp: string;
+    collection: string;
+    document_key?: string;
+    full_document?: T;
+    update_description?: UpdateDescription;
+}
+export interface WatchOptions extends OperationOptions {
+    collections?: string[];
+    operations?: ChangeOperationType[];
+    resumeAfter?: string;
+    startAtLsn?: number;
+    fullDocument?: "default" | "always" | "omit";
+    heartbeatMs?: number;
+    maxAwaitMs?: number;
+    autoReconnect?: boolean;
+    maxReconnectAttempts?: number;
+}
+export interface LunaDBChangeStream<T = any> extends AsyncIterable<ChangeEvent<T>> {
+    readonly stream: ReadableStream<ChangeEvent<T>>;
+    readonly lastResumeToken: string | null;
+    close(): Promise<void>;
+}
 export declare const DEFAULT_PORT = 5876;
 export declare const MAX_AUTH_FIELD_LEN = 1024;
 export declare const MAX_TOKEN_FIELD_LEN = 4096;
@@ -264,6 +298,9 @@ declare class LunaDBConnection {
     private readonly sendQueue;
     private onCloseCallback;
     private connectAbort;
+    private pendingWatchUpgrade;
+    private watchSubFrameHandler;
+    armWatchUpgrade(onAck: (data: Buffer) => void, onSubFrame: (kind: number, payload: Buffer) => void): void;
     connect(tlsOptions: tls.ConnectionOptions, username: string, password: string, connectTimeoutMs: number, onClosed: () => void, opts?: OperationOptions, v2Opts?: {
         token?: string;
         database?: string;
@@ -422,5 +459,10 @@ export declare class LunaDBClient {
     compact(col?: string, opts?: OperationOptions): Promise<MutationResult>;
     /** Issues a signed HMAC-SHA256 session token bound to the current user and auth generation. */
     issueAuthToken(ttlSeconds?: number, opts?: OperationOptions): Promise<TokenResult>;
+    /**
+     * Opens a dedicated, non-pooled L4 TLS Change Stream (CmdWatch = 39) exposing both a standard
+     * WHATWG ReadableStream<ChangeEvent<T>> and AsyncIterable (`for await (const ev of client.watch())`).
+     */
+    watch<T = any>(opts?: WatchOptions): LunaDBChangeStream<T>;
 }
 export default LunaDBClient;

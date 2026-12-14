@@ -44,6 +44,10 @@ const CMD_ANALYZE = 35;
 const CMD_COMPACT = 36;
 const CMD_REPL_STREAM = 37;
 const CMD_COLLECTION_ITEM_MUTATE = 38;
+const CMD_WATCH = 39;
+const WATCH_FRAME_EVENT = 1;
+const WATCH_FRAME_HEARTBEAT = 2;
+const WATCH_FRAME_END = 3;
 // --- Server ResponseStatus Codes (1..6) ---
 export const STATUS_OK = 1;
 export const STATUS_NOT_FOUND = 2;
@@ -72,6 +76,7 @@ export const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
 export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
 export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
+export const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
 export const DEFAULT_PORT = 5876;
 // --- Protocol Safety Limits matching LunaDB internal/protocol/protocol.go ---
 export const MAX_AUTH_FIELD_LEN = 1024;
@@ -721,6 +726,11 @@ class LunaDBConnection {
     sendQueue = [];
     onCloseCallback = null;
     connectAbort = null;
+    pendingWatchUpgrade = null;
+    watchSubFrameHandler = null;
+    armWatchUpgrade(onAck, onSubFrame) {
+        this.pendingWatchUpgrade = { onAck, onSubFrame };
+    }
     connect(tlsOptions, username, password, connectTimeoutMs, onClosed, opts, v2Opts) {
         this.onCloseCallback = onClosed;
         if (this.isClosed) {
@@ -832,6 +842,7 @@ class LunaDBConnection {
                             "quota_errors",
                             "timelines",
                             "atomic_ops",
+                            "change_streams",
                         ],
                     };
                     if (v2Opts?.database) {
@@ -925,6 +936,28 @@ class LunaDBConnection {
     }
     tryProcessResponse() {
         while (this.rx.length >= 5) {
+            if (this.watchSubFrameHandler) {
+                const subLen = this.rx.peekUInt32LE(1);
+                if (subLen > MAX_BYTES_LEN) {
+                    this.close(new LunaDBProtocolError(`Watch sub-frame length (${subLen} bytes) exceeds maximum allowed limit (${MAX_BYTES_LEN} bytes)`));
+                    return;
+                }
+                const totalSub = 5 + subLen;
+                if (this.rx.length < totalSub) {
+                    return;
+                }
+                const subBuf = this.rx.consume(totalSub);
+                const subKind = subBuf[0];
+                const subPayload = subLen === 0 ? EMPTY_BUFFER : subBuf.subarray(5, totalSub);
+                try {
+                    this.watchSubFrameHandler(subKind, subPayload);
+                }
+                catch (err) {
+                    this.close(err instanceof Error ? err : new LunaDBProtocolError(String(err)));
+                    return;
+                }
+                continue;
+            }
             if (!this.activeRequest) {
                 // Unexpected unsolicited bytes on a lockstep connection indicate framing desync.
                 this.close(new LunaDBProtocolError("Received unexpected unsolicited data from server"));
@@ -961,6 +994,15 @@ class LunaDBConnection {
             const req = this.activeRequest;
             this.activeRequest = null;
             this.clearRequestHooks(req);
+            if (status === STATUS_OK && this.pendingWatchUpgrade) {
+                const upg = this.pendingWatchUpgrade;
+                this.pendingWatchUpgrade = null;
+                this.watchSubFrameHandler = upg.onSubFrame;
+                upg.onAck(data);
+            }
+            else {
+                this.pendingWatchUpgrade = null;
+            }
             req.resolve({ status, message, data });
             if (serverWillCloseConnection(status, message, data)) {
                 // Server closes the socket immediately; reject any queued requests without writing to it.
@@ -2216,6 +2258,318 @@ export class LunaDBClient {
                 expiresAt: d.expires_at instanceof Date ? d.expires_at : new Date(d.expires_at),
             };
         }, opts);
+    }
+    /**
+     * Opens a dedicated, non-pooled L4 TLS Change Stream (CmdWatch = 39) exposing both a standard
+     * WHATWG ReadableStream<ChangeEvent<T>> and AsyncIterable (`for await (const ev of client.watch())`).
+     */
+    watch(opts) {
+        let resumeToken = opts?.resumeAfter ?? null;
+        let closedByCaller = false;
+        let activeConn = null;
+        const autoReconnect = Boolean(opts?.autoReconnect);
+        const maxReconnects = opts?.maxReconnectAttempts ?? (autoReconnect ? 5 : 0);
+        const stopActiveConn = () => {
+            if (activeConn) {
+                const c = activeConn;
+                activeConn = null;
+                c.close(new LunaDBConnectionError("Change stream closed"));
+            }
+        };
+        const abortHandler = () => {
+            closedByCaller = true;
+            stopActiveConn();
+        };
+        if (opts?.signal) {
+            if (opts.signal.aborted) {
+                closedByCaller = true;
+            }
+            else {
+                opts.signal.addEventListener("abort", abortHandler, { once: true });
+            }
+        }
+        const cleanupSignal = () => {
+            if (opts?.signal) {
+                opts.signal.removeEventListener("abort", abortHandler);
+            }
+        };
+        const dialDedicatedWatch = async (currentResume, onSubFrame, onClosed) => {
+            this.validateCredentials();
+            const tlsOptions = this.buildTLSOptions();
+            let lastErr;
+            for (let attempt = 0; attempt <= this.wakeRetryAttempts; attempt++) {
+                if (this.closed || closedByCaller) {
+                    throw opts?.signal?.aborted
+                        ? createAbortError(opts.signal)
+                        : new LunaDBConnectionError("Change stream closed");
+                }
+                const conn = new LunaDBConnection();
+                let streamStarted = false;
+                try {
+                    await conn.connect(tlsOptions, this.username, this.password, this.connectTimeoutMs, () => {
+                        if (streamStarted) {
+                            onClosed();
+                        }
+                    }, opts, {
+                        token: this.token || undefined,
+                        database: this.targetDatabase || undefined,
+                    });
+                }
+                catch (err) {
+                    lastErr = err;
+                    if (err instanceof LunaDBError &&
+                        err.code === ERR_ENDPOINT_WAKING &&
+                        attempt < this.wakeRetryAttempts &&
+                        !this.closed &&
+                        !closedByCaller) {
+                        await sleepWithSignal(100, attempt, opts?.signal);
+                        continue;
+                    }
+                    throw err instanceof Error
+                        ? err
+                        : new LunaDBConnectionError(String(err));
+                }
+                const wireOpts = {};
+                if (opts?.collections?.length)
+                    wireOpts.collections = opts.collections;
+                if (opts?.operations?.length)
+                    wireOpts.operations = opts.operations;
+                if (currentResume) {
+                    wireOpts.resume_after = currentResume;
+                }
+                else if (opts?.startAtLsn && opts.startAtLsn > 0) {
+                    wireOpts.start_at_lsn = Long.fromNumber(opts.startAtLsn);
+                }
+                if (opts?.fullDocument)
+                    wireOpts.full_document = opts.fullDocument;
+                if (opts?.heartbeatMs && opts.heartbeatMs > 0) {
+                    wireOpts.heartbeat_ms = opts.heartbeatMs;
+                }
+                if (opts?.maxAwaitMs && opts.maxAwaitMs > 0) {
+                    wireOpts.max_await_ms = opts.maxAwaitMs;
+                }
+                const watchPayload = this.serializeBSON(wireOpts);
+                const watchFrame = buildFrame(CMD_WATCH, bytesArg(watchPayload, "watch_options"));
+                conn.armWatchUpgrade((ackData) => {
+                    activeConn = conn;
+                    streamStarted = true;
+                    if (ackData.length > 0) {
+                        const ack = this.deserializeBSON(ackData);
+                        if (typeof ack.resume_token === "string" &&
+                            ack.resume_token.length > 0) {
+                            resumeToken = ack.resume_token;
+                        }
+                    }
+                }, onSubFrame);
+                let res;
+                try {
+                    res = await conn.sendFrame(watchFrame, {
+                        timeoutMs: opts?.timeoutMs ?? this.defaultRequestTimeoutMs,
+                        signal: opts?.signal,
+                    });
+                }
+                catch (err) {
+                    streamStarted = false;
+                    if (activeConn === conn)
+                        activeConn = null;
+                    conn.close();
+                    throw err;
+                }
+                if (res.status !== STATUS_OK) {
+                    streamStarted = false;
+                    if (activeConn === conn)
+                        activeConn = null;
+                    const srvErr = parseServerError(res.status, res.message, res.data);
+                    conn.close(srvErr);
+                    throw srvErr;
+                }
+                return;
+            }
+            throw lastErr instanceof Error
+                ? lastErr
+                : new LunaDBConnectionError(String(lastErr));
+        };
+        const stream = new ReadableStream({
+            start: (controller) => {
+                let reconnectAttempt = 0;
+                let settled = false;
+                const finishClose = () => {
+                    if (settled)
+                        return;
+                    settled = true;
+                    cleanupSignal();
+                    stopActiveConn();
+                    try {
+                        controller.close();
+                    }
+                    catch {
+                        // already closed
+                    }
+                };
+                const finishError = (err) => {
+                    if (settled)
+                        return;
+                    settled = true;
+                    cleanupSignal();
+                    stopActiveConn();
+                    try {
+                        controller.error(err);
+                    }
+                    catch {
+                        // already errored
+                    }
+                };
+                const connectLoop = async () => {
+                    if (closedByCaller || this.closed) {
+                        if (opts?.signal?.aborted) {
+                            finishError(createAbortError(opts.signal));
+                        }
+                        else {
+                            finishClose();
+                        }
+                        return;
+                    }
+                    let terminalError = null;
+                    let awaitCompleted = false;
+                    try {
+                        await dialDedicatedWatch(resumeToken, (kind, payload) => {
+                            if (settled || closedByCaller)
+                                return;
+                            if (kind === WATCH_FRAME_EVENT) {
+                                reconnectAttempt = 0;
+                                const ev = this.deserializeBSON(payload);
+                                ev.term = Number(ev.term ?? 1);
+                                ev.lsn = Number(ev.lsn ?? 0);
+                                if (typeof ev.id === "string" && ev.id.length > 0) {
+                                    resumeToken = ev.id;
+                                }
+                                controller.enqueue(ev);
+                            }
+                            else if (kind === WATCH_FRAME_HEARTBEAT) {
+                                reconnectAttempt = 0;
+                                if (payload.length > 0) {
+                                    const hb = this.deserializeBSON(payload);
+                                    if (typeof hb.resume_token === "string" &&
+                                        hb.resume_token.length > 0) {
+                                        resumeToken = hb.resume_token;
+                                    }
+                                }
+                            }
+                            else if (kind === WATCH_FRAME_END) {
+                                const endDoc = payload.length > 0
+                                    ? this.deserializeBSON(payload)
+                                    : {};
+                                if (typeof endDoc.details?.resume_token === "string" &&
+                                    endDoc.details.resume_token.length > 0) {
+                                    resumeToken = endDoc.details.resume_token;
+                                }
+                                if (endDoc.code === "WATCH_AWAIT_COMPLETED") {
+                                    awaitCompleted = true;
+                                    finishClose();
+                                    return;
+                                }
+                                terminalError = new LunaDBError(STATUS_ERROR, endDoc.message ?? endDoc.code ?? "Watch stream ended", {
+                                    code: endDoc.code,
+                                    retryable: Boolean(endDoc.retryable),
+                                    details: endDoc.details,
+                                });
+                                stopActiveConn();
+                            }
+                        }, () => {
+                            if (settled || closedByCaller || awaitCompleted) {
+                                if (!settled)
+                                    finishClose();
+                                return;
+                            }
+                            const canRetry = autoReconnect &&
+                                reconnectAttempt < maxReconnects &&
+                                (!terminalError || terminalError.retryable);
+                            if (canRetry) {
+                                const attemptNum = reconnectAttempt++;
+                                sleepWithSignal(120, attemptNum, opts?.signal)
+                                    .then(() => connectLoop())
+                                    .catch((e) => finishError(e));
+                                return;
+                            }
+                            if (terminalError) {
+                                finishError(terminalError);
+                            }
+                            else {
+                                finishClose();
+                            }
+                        });
+                    }
+                    catch (err) {
+                        if (closedByCaller && !opts?.signal?.aborted) {
+                            finishClose();
+                            return;
+                        }
+                        const isRetryable = autoReconnect &&
+                            reconnectAttempt < maxReconnects &&
+                            !(err instanceof LunaDBError &&
+                                err.code &&
+                                !err.retryable) &&
+                            !opts?.signal?.aborted;
+                        if (isRetryable) {
+                            const attemptNum = reconnectAttempt++;
+                            try {
+                                await sleepWithSignal(120, attemptNum, opts?.signal);
+                                await connectLoop();
+                                return;
+                            }
+                            catch (abErr) {
+                                finishError(abErr);
+                                return;
+                            }
+                        }
+                        finishError(err);
+                    }
+                };
+                void connectLoop();
+            },
+            cancel: () => {
+                closedByCaller = true;
+                cleanupSignal();
+                stopActiveConn();
+            },
+        });
+        return {
+            stream,
+            get lastResumeToken() {
+                return resumeToken;
+            },
+            async close() {
+                closedByCaller = true;
+                cleanupSignal();
+                stopActiveConn();
+                try {
+                    await stream.cancel();
+                }
+                catch {
+                    // ignore if locked by active reader; underlying socket close finishes reader cleanly
+                }
+            },
+            async *[Symbol.asyncIterator]() {
+                const reader = stream.getReader();
+                try {
+                    while (true) {
+                        const { value, done } = await reader.read();
+                        if (done)
+                            break;
+                        yield value;
+                    }
+                }
+                finally {
+                    try {
+                        await reader.cancel();
+                    }
+                    catch {
+                        // ignore
+                    }
+                    reader.releaseLock();
+                }
+            },
+        };
     }
 }
 async function sleepWithSignal(baseMs, attempt, signal) {

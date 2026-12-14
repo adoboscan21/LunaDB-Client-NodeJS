@@ -21,6 +21,41 @@ export declare const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
 export declare const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
 export declare const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export declare const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
+export declare const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
+export type HttpChangeOperationType = "insert" | "update" | "delete" | "collection_drop";
+export interface HttpUpdateDescription {
+    updated_fields?: Record<string, any>;
+    removed_fields?: string[];
+}
+export interface HttpChangeEvent<T = any> {
+    id: string;
+    operation_type: HttpChangeOperationType;
+    cluster_id: string;
+    term: number;
+    lsn: number;
+    timestamp: string;
+    collection: string;
+    document_key?: string;
+    full_document?: T;
+    update_description?: HttpUpdateDescription;
+}
+export interface HttpWatchOptions extends HttpOperationOptions {
+    collections?: string[];
+    operations?: HttpChangeOperationType[];
+    resumeAfter?: string;
+    startAtLsn?: number;
+    fullDocument?: "default" | "always" | "omit";
+    heartbeatMs?: number;
+    maxAwaitMs?: number;
+    format?: "ndjson" | "sse";
+    autoReconnect?: boolean;
+    maxReconnectAttempts?: number;
+}
+export interface LunaDBEdgeChangeStream<T = any> extends AsyncIterable<HttpChangeEvent<T>> {
+    readonly stream: ReadableStream<HttpChangeEvent<T>>;
+    readonly lastResumeToken: string | null;
+    close(): Promise<void>;
+}
 export interface LunaDBHttpClientOptions {
     /** Base URL of the LunaDB HTTP/2 Edge gateway (e.g. "https://ep-abc123.us-east-1.lunadb.cloud"). */
     baseUrl: string;
@@ -141,5 +176,10 @@ export declare class LunaDBHttpClient {
     collectionIndexCreateEx(collection: string, indexSpec: Record<string, any>, opts?: HttpOperationOptions): Promise<Record<string, any>>;
     collectionSchemaSet(collection: string, schema: Record<string, any> | null, opts?: HttpOperationOptions): Promise<void>;
     collectionAnalyze(collection: string, opts?: HttpOperationOptions): Promise<HttpAnalyzeResult>;
+    /**
+     * Opens a real-time Edge HTTP/2 Change Stream (`/v1/watch` via SSE or NDJSON) using 100% pure
+     * WHATWG Web Streams (`ReadableStream<HttpChangeEvent<T>>`) + `AsyncIterable` with zero `node:*` imports.
+     */
+    watch<T = any>(opts?: HttpWatchOptions): LunaDBEdgeChangeStream<T>;
 }
 export default LunaDBHttpClient;
