@@ -2360,3 +2360,100 @@ test("Phase H (v3.0): Causal sessionLsn tracking, default primary v2.1 compat, a
   assert.equal(seenHeaders[3]["X-LunaDB-Read-Preference"], "secondaryPreferred");
   assert.equal(seenHeaders[3]["X-LunaDB-Min-LSN"], "512");
 });
+
+test("Defense in depth: failed Tx.rollback (ERR_RATE_LIMITED or socket drop) evicts dirty socket from pool", async () => {
+  let connOrdinal = 0;
+  let poisonedBegins = 0;
+  const connStates = new WeakMap();
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    let st = connStates.get(socket);
+    if (!st) {
+      connOrdinal++;
+      st = { id: connOrdinal, inTx: false };
+      connStates.set(socket, st);
+    }
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 25) {
+      // CMD_BEGIN
+      if (st.inTx) {
+        poisonedBegins++;
+        socket.write(encodeResp(STATUS_ERROR, "ERROR: A transaction is already in progress."));
+        return true;
+      }
+      st.inTx = true;
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(`tx-${st.id}`)));
+      return true;
+    }
+    if (cmd === 27) {
+      // CMD_ROLLBACK
+      if (st.id === 1) {
+        // Simulate server returning ERR_RATE_LIMITED on ROLLBACK while leaving TX open on conn #1!
+        const errPayload = BSON.serialize({
+          code: ERR_RATE_LIMITED,
+          retryable: true,
+          message: "operation rate limit exceeded",
+        });
+        socket.write(encodeResp(STATUS_ERROR, "ERROR: operation rate limit exceeded", errPayload));
+        return true;
+      }
+      if (st.id === 2) {
+        // Simulate transport drop during ROLLBACK on conn #2!
+        socket.destroy();
+        return false;
+      }
+      st.inTx = false;
+      socket.write(encodeResp(STATUS_OK, "OK"));
+      return true;
+    }
+    if (cmd === 26) {
+      // CMD_COMMIT
+      st.inTx = false;
+      socket.write(encodeResp(STATUS_OK, "OK"));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+    requestTimeoutMs: 2000,
+  });
+
+  try {
+    await client.connect();
+    assert.equal(srv.connectionCount, 1);
+
+    // 1. Callback fails -> ROLLBACK returns ERR_RATE_LIMITED -> dirty conn #1 MUST be discarded!
+    await assert.rejects(
+      () =>
+        client.runInTx(async () => {
+          throw new Error("boom-1");
+        }),
+      /boom-1/,
+    );
+
+    // 2. Next runInTx must dial fresh conn #2; callback fails -> ROLLBACK drops socket -> conn #2 discarded!
+    await assert.rejects(
+      () =>
+        client.runInTx(async () => {
+          throw new Error("boom-2");
+        }),
+      /boom-2/,
+    );
+
+    // 3. Next runInTx must dial fresh conn #3 and commit cleanly with 0 poisoned BEGIN errors!
+    const okVal = await client.runInTx(async () => "clean-commit");
+    assert.equal(okVal, "clean-commit");
+    assert.equal(poisonedBegins, 0, "Dirty socket must never be reused for a new BEGIN");
+    assert.equal(srv.connectionCount, 3, "Expected 3 connections (conn #1 and #2 evicted after failed rollback)");
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});

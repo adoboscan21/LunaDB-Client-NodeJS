@@ -1966,10 +1966,13 @@ export class Tx {
       throw parseServerError(res.status, res.message, res.data);
     }
 
-    this.client.release(this.conn);
     if (res.status !== STATUS_OK) {
+      // Defense in depth: if ROLLBACK fails with any non-OK server response (e.g. ERR_RATE_LIMITED),
+      // the server may still hold an open transaction on this socket. Destroy it instead of poisoning the pool.
+      this.client.discardConnection(this.conn);
       throw parseServerError(res.status, res.message, res.data);
     }
+    this.client.release(this.conn);
     let commitLsn = extractCommitLsnFromResponse(res.message);
     if (!commitLsn && res.data.length > 0) {
       try {
@@ -2015,8 +2018,15 @@ export class Tx {
       throw parseServerError(res.status, res.message, res.data);
     }
 
-    // Server clears CurrentTransactionID before tm.Commit, so even on logical commit
-    // failure the connection is clean and can safely return to the pool.
+    // Server clears CurrentTransactionID inside HandleCommit, EXCEPT when rejected earlier in the dispatcher
+    // (such as ERR_RATE_LIMITED) where the transaction remains open on the socket. Destroy the socket in that case.
+    if (
+      res.status !== STATUS_OK &&
+      extractStructuredErrorCode(res.status, res.data) === ERR_RATE_LIMITED
+    ) {
+      this.client.discardConnection(this.conn);
+      throw parseServerError(res.status, res.message, res.data);
+    }
     this.client.release(this.conn);
     if (res.status !== STATUS_OK) {
       throw parseServerError(res.status, res.message, res.data);
