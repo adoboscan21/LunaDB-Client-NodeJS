@@ -140,6 +140,7 @@ export interface WatchOptions extends OperationOptions {
 
 export interface LunaDBChangeStream<T = any> extends AsyncIterable<ChangeEvent<T>> {
   readonly stream: ReadableStream<ChangeEvent<T>>;
+  readonly ready: Promise<void>;
   readonly lastResumeToken: string | null;
   close(): Promise<void>;
 }
@@ -3519,6 +3520,25 @@ export class LunaDBClient {
     let resumeToken: string | null = opts?.resumeAfter ?? null;
     let closedByCaller = false;
     let activeConn: LunaDBConnection | null = null;
+    let readySettled = false;
+    let resolveReady!: () => void;
+    let rejectReady!: (err: unknown) => void;
+    const readyPromise = new Promise<void>((res, rej) => {
+      resolveReady = () => {
+        if (!readySettled) {
+          readySettled = true;
+          res();
+        }
+      };
+      rejectReady = (err: unknown) => {
+        if (!readySettled) {
+          readySettled = true;
+          rej(err);
+        }
+      };
+    });
+    // Prevent unhandled rejection when callers only consume `stream` / `for await` without awaiting `ready`.
+    readyPromise.catch(() => {});
     const autoReconnect = Boolean(opts?.autoReconnect);
     const maxReconnects =
       opts?.maxReconnectAttempts ?? (autoReconnect ? 5 : 0);
@@ -3637,6 +3657,7 @@ export class LunaDBClient {
                 resumeToken = ack.resume_token;
               }
             }
+            resolveReady();
           },
           onSubFrame,
         );
@@ -3675,6 +3696,7 @@ export class LunaDBClient {
         const finishClose = () => {
           if (settled) return;
           settled = true;
+          resolveReady();
           cleanupSignal();
           stopActiveConn();
           try {
@@ -3687,6 +3709,7 @@ export class LunaDBClient {
         const finishError = (err: unknown) => {
           if (settled) return;
           settled = true;
+          rejectReady(err);
           cleanupSignal();
           stopActiveConn();
           try {
@@ -3832,6 +3855,7 @@ export class LunaDBClient {
 
     return {
       stream,
+      ready: readyPromise,
       get lastResumeToken() {
         return resumeToken;
       },

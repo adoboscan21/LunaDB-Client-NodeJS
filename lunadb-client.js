@@ -2323,6 +2323,25 @@ export class LunaDBClient {
         let resumeToken = opts?.resumeAfter ?? null;
         let closedByCaller = false;
         let activeConn = null;
+        let readySettled = false;
+        let resolveReady;
+        let rejectReady;
+        const readyPromise = new Promise((res, rej) => {
+            resolveReady = () => {
+                if (!readySettled) {
+                    readySettled = true;
+                    res();
+                }
+            };
+            rejectReady = (err) => {
+                if (!readySettled) {
+                    readySettled = true;
+                    rej(err);
+                }
+            };
+        });
+        // Prevent unhandled rejection when callers only consume `stream` / `for await` without awaiting `ready`.
+        readyPromise.catch(() => { });
         const autoReconnect = Boolean(opts?.autoReconnect);
         const maxReconnects = opts?.maxReconnectAttempts ?? (autoReconnect ? 5 : 0);
         const stopActiveConn = () => {
@@ -2416,6 +2435,7 @@ export class LunaDBClient {
                             resumeToken = ack.resume_token;
                         }
                     }
+                    resolveReady();
                 }, onSubFrame);
                 let res;
                 try {
@@ -2453,6 +2473,7 @@ export class LunaDBClient {
                     if (settled)
                         return;
                     settled = true;
+                    resolveReady();
                     cleanupSignal();
                     stopActiveConn();
                     try {
@@ -2466,6 +2487,7 @@ export class LunaDBClient {
                     if (settled)
                         return;
                     settled = true;
+                    rejectReady(err);
                     cleanupSignal();
                     stopActiveConn();
                     try {
@@ -2591,6 +2613,7 @@ export class LunaDBClient {
         });
         return {
             stream,
+            ready: readyPromise,
             get lastResumeToken() {
                 return resumeToken;
             },

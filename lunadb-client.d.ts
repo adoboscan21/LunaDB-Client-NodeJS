@@ -62,6 +62,7 @@ export interface WatchOptions extends OperationOptions {
 }
 export interface LunaDBChangeStream<T = any> extends AsyncIterable<ChangeEvent<T>> {
     readonly stream: ReadableStream<ChangeEvent<T>>;
+    readonly ready: Promise<void>;
     readonly lastResumeToken: string | null;
     close(): Promise<void>;
 }
