@@ -1,9 +1,11 @@
-# LunaDB Official Node.js, TypeScript & Edge Client (`lunadb-client` — `v2.1.0`)
+# LunaDB Official Node.js, TypeScript & Edge Client (`lunadb-client` — `v3.0.0`)
 
-The official ESM/TypeScript connector for **LunaDB v2.1.0** (`v2.1.0`). Ships two complementary entry points in one package:
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
 
-1. **`lunadb-client`** — Full-featured TLS 1.2+ binary protocol client for Node.js (`>= 20.19.0`) with `lunadb://` connection URI support (`new LunaDBClient("lunadb://...")` / `LunaDBClient.fromURI`), connection pooling, `maxIdleTimeMs` eviction, safe dead-socket read recovery, `TCP_NODELAY`, mandatory **Protocol v2.1** negotiation (`CmdHello`), structured error codes, **MVCC Snapshot Isolation** (`begin` / `runInTx`), industrial v2 indexes, BSON schemas, keyset cursor pagination, Fast-Auth HMAC-SHA256 session tokens, `AbortSignal` cancellation, and full `int64 > 2^53` fidelity.
-2. **`lunadb-client/http`** — Ultra-lightweight pure-ESM HTTP/2 Edge client using standard `globalThis.fetch` with **zero `node:*` built-in imports**, Scale-to-Zero wake-up retries (`maxWakeRetries`), and full compatibility with **Cloudflare Workers**, **Vercel Edge**, **Deno Deploy**, **Bun**, browsers, and Node.js 20+.
+The official ESM/TypeScript connector for **LunaDB v3.0.0** (`v3.0.0`). Ships two complementary entry points in one package:
+
+1. **`lunadb-client`** — Full-featured TLS 1.2+ binary protocol client for Node.js (`>= 20.19.0`) with `lunadb://` connection URI support (`new LunaDBClient("lunadb://...")` / `LunaDBClient.fromURI`), connection pooling, `maxIdleTimeMs` eviction, safe dead-socket read recovery, `TCP_NODELAY`, mandatory **Protocol v2** negotiation (`CmdHello`), atomic in-place operators (`collectionItemMutate`), demand-driven **Change Streams (`watch` -> `AsyncIterable` & Web `ReadableStream`)**, **BM25 Full-Text + HNSW Vector + RRF Hybrid Search**, causal read-after-write replica routing (`readPreference: "secondaryPreferred"` + `sessionLsn`), structured error codes, **MVCC Snapshot Isolation** (`begin` / `runInTx`), `AbortSignal` cancellation, and full `int64 > 2^53` fidelity.
+2. **`lunadb-client/http`** — Ultra-lightweight pure-ESM HTTP/2 Edge client using standard `globalThis.fetch` and Web `ReadableStream` SSE Change Streams (`watch`) with **zero `node:*` built-in imports**, Scale-to-Zero wake-up retries (`maxWakeRetries`), causal `X-LunaDB-Min-LSN` propagation, and full compatibility with **Cloudflare Workers**, **Vercel Edge**, **Deno Deploy**, **Bun**, browsers, and Node.js 20+.
 
 ---
 
@@ -491,6 +493,12 @@ await db.collectionAnalyze("events");
 npm run build            # Compile TypeScript -> lunadb-client.{js,d.ts} & http-client.{js,d.ts}
 npm run typecheck        # Strict tsc --noEmit verification
 npm run test:unit        # Isolated unit test suite (node:test, no external server required)
-npm run test:integration # End-to-end integration suite against a local LunaDB v2.1.0 server
+npm run test:integration # End-to-end integration suite against a local LunaDB v3.0.0 server
 npm pack --dry-run       # Inspect clean 7-file ESM tarball contents
 ```
+
+---
+
+## 7. License
+
+Licensed under the **Apache License, Version 2.0** (`Copyright 2025-2026 Adonay Boscán`). See [LICENSE](LICENSE) for the full license text.

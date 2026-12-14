@@ -1299,7 +1299,7 @@ class LunaDBConnection {
           const helloDoc: Record<string, any> = {
             protocol_version: 2,
             client_name: "LunaDB-Client-NodeJS",
-            client_version: "2.1.0",
+            client_version: "3.0.0",
             capabilities: [
               "structured_errors",
               "index_v2",

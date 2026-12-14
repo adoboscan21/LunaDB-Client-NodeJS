@@ -401,7 +401,7 @@ async function main() {
     // PHASE 9B: Protocol v2.1 Features (ServerInfo, URI client, IndexCreateEx, Schema, Analyze, Cursor, MVCC RunInTx, Fast-Auth Token)
     await runTest("21b. Protocol v2.1: URI Client, Indexes, Schema, Analyze, Cursor, MVCC runInTx & Token Auth", async () => {
       assert.strictEqual(client.serverInfo?.protocol_version, 2);
-      assert.strictEqual(client.serverInfo?.server_version, "2.1.0");
+      assert.strictEqual(client.serverInfo?.server_version, "3.0.0");
       assert.ok((client.serverInfo?.term ?? 0) >= 1);
 
       const v2Col = `v2_node_${runId}`;

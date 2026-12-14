@@ -174,11 +174,11 @@ async function startMockTLSServer(certBundle, onCommand) {
               socket.write(
                 encodeResp(
                   STATUS_OK,
-                  "OK: LunaDB v2.1.0 ready",
+                  "OK: LunaDB v3.0.0 ready",
                   Buffer.from(
                     BSON.serialize({
                       protocol_version: 2,
-                      server_version: "2.1.0",
+                      server_version: "3.0.0",
                       role: "primary",
                       cluster_id: "mock-cluster",
                       term: 1,
@@ -1144,7 +1144,7 @@ test("Protocol v2: CmdHello negotiation, structured errors, runInTx MVCC retry, 
   try {
     await client.connect();
     assert.equal(client.serverInfo?.protocol_version, 2);
-    assert.equal(client.serverInfo?.server_version, "2.1.0");
+    assert.equal(client.serverInfo?.server_version, "3.0.0");
     assert.equal(client.serverInfo?.term, 1);
 
     const val = await client.runInTx(async () => "committed-on-3rd", {

@@ -1,7 +1,7 @@
 {
   "name": "lunadb-client",
-  "version": "2.1.0",
-  "description": "Official Node.js and Edge HTTP/2 client library for LunaDB v2.1 - Pebble LSM + MVCC Snapshot Isolation document database.",
+  "version": "3.0.0",
+  "description": "Official Node.js and Zero-Node Edge HTTP/2 client library for LunaDB v3.0.0 — ACID Document, BM25 Full-Text & HNSW Vector database with Change Streams and Atomic Operators.",
   "main": "./lunadb-client.js",
   "types": "./lunadb-client.d.ts",
   "type": "module",
@@ -44,7 +44,7 @@
     "mvcc"
   ],
   "author": "Adonay Boscán <adoboscan21@gmail.com>",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "bugs": {
     "url": "https://github.com/adoboscan21/lunadb-client-NodeJS/issues"
   },
