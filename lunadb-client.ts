@@ -62,6 +62,7 @@ const CMD_ANALYZE = 35;
 const CMD_COMPACT = 36;
 const CMD_COLLECTION_ITEM_MUTATE = 38;
 const CMD_WATCH = 39;
+const CMD_COLLECTION_ITEM_GET_MANY = 40;
 
 const WATCH_FRAME_EVENT = 1;
 const WATCH_FRAME_HEARTBEAT = 2;
@@ -153,6 +154,7 @@ export const MAX_BCRYPT_PASSWORD_BYTES = 72;
 export const MAX_STRING_LEN = 32 * 1024 * 1024; // 32 MB
 export const MAX_BYTES_LEN = 64 * 1024 * 1024; // 64 MB
 export const MAX_DELETE_KEYS_COUNT = 100000;
+export const MAX_MGET_KEYS = 10000;
 export const MAX_TOTAL_PAYLOAD_LEN = 160 * 1024 * 1024; // 160 MB
 
 const DEFAULT_POOL_SIZE = 100;
@@ -350,6 +352,18 @@ export interface GetResult<T = any> {
   found: boolean;
   message: string;
   value: T | null;
+}
+
+export interface MGetItem<T = any> {
+  _id: string;
+  doc: T;
+}
+
+export interface MGetResult<T = any> {
+  results: Array<MGetItem<T>>;
+  documents: Record<string, T>;
+  missing: string[];
+  message: string;
 }
 
 export interface MutationResult<T = any> {
@@ -1760,6 +1774,43 @@ export class Tx {
     };
   }
 
+  /** Batch-fetches multiple items within the transaction (Read-Your-Own-Writes). */
+  public async collectionItemGetMany<T = any>(
+    col: string,
+    keys: string[],
+    opts?: OperationOptions,
+  ): Promise<MGetResult<T>> {
+    if (keys.length > MAX_MGET_KEYS) {
+      throw new LunaDBProtocolError(
+        `mget keys count (${keys.length}) exceeds maximum allowed limit (${MAX_MGET_KEYS})`,
+      );
+    }
+    const frame = buildFrame(
+      CMD_COLLECTION_ITEM_GET_MANY,
+      strArg(col, "collection"),
+      keysArg(keys),
+    );
+    const res = await this.execute(frame, opts);
+    const decoded =
+      res.data.length > 0
+        ? this.client.deserializeBSON<{
+            results?: Array<MGetItem<T>>;
+            missing?: string[];
+          }>(res.data)
+        : {};
+    const results = Array.isArray(decoded.results) ? decoded.results : [];
+    const documents: Record<string, T> = {};
+    for (const item of results) {
+      documents[item._id] = item.doc;
+    }
+    return {
+      results,
+      documents,
+      missing: Array.isArray(decoded.missing) ? decoded.missing : [],
+      message: res.message,
+    };
+  }
+
   public async collectionItemSet<T = any>(
     col: string,
     value: T,
@@ -2106,6 +2157,7 @@ function isIdempotentReadCommand(cmd: number): boolean {
     cmd === CMD_COLLECTION_LIST ||
     cmd === CMD_COLLECTION_INDEX_LIST ||
     cmd === CMD_COLLECTION_ITEM_GET ||
+    cmd === CMD_COLLECTION_ITEM_GET_MANY ||
     cmd === CMD_COLLECTION_ITEM_LIST ||
     cmd === CMD_COLLECTION_QUERY ||
     cmd === CMD_COLLECTION_SCHEMA_GET
@@ -3177,6 +3229,48 @@ export class LunaDBClient {
       },
       opts,
       true,
+    );
+  }
+
+  /** Batch-fetches up to MAX_MGET_KEYS documents over a single server snapshot. */
+  public async collectionItemGetMany<T = any>(
+    col: string,
+    keys: string[],
+    opts?: OperationOptions,
+  ): Promise<MGetResult<T>> {
+    if (keys.length > MAX_MGET_KEYS) {
+      throw new LunaDBProtocolError(
+        `mget keys count (${keys.length}) exceeds maximum allowed limit (${MAX_MGET_KEYS})`,
+      );
+    }
+    const frame = buildFrame(
+      CMD_COLLECTION_ITEM_GET_MANY,
+      strArg(col, "collection"),
+      keysArg(keys),
+    );
+    return this.execute(
+      frame,
+      (r) => {
+        const decoded =
+          r.data.length > 0
+            ? this.deserializeBSON<{
+                results?: Array<MGetItem<T>>;
+                missing?: string[];
+              }>(r.data)
+            : {};
+        const results = Array.isArray(decoded.results) ? decoded.results : [];
+        const documents: Record<string, T> = {};
+        for (const item of results) {
+          documents[item._id] = item.doc;
+        }
+        return {
+          results,
+          documents,
+          missing: Array.isArray(decoded.missing) ? decoded.missing : [],
+          message: r.message,
+        };
+      },
+      opts,
     );
   }
 

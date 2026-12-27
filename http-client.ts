@@ -182,6 +182,12 @@ export interface HttpGetResult<T = any> {
   value: T | null;
 }
 
+export interface HttpMGetResult<T = any> {
+  documents: Record<string, T>;
+  results: Array<{ _id: string; doc: T }>;
+  missing: string[];
+}
+
 export interface HttpTokenResult {
   token: string;
   username: string;
@@ -616,6 +622,27 @@ export class LunaDBHttpClient {
       opts,
     );
     return { found: Boolean(res.found), value: res.found ? (res.value ?? null) : null };
+  }
+
+  public async collectionItemGetMany<T = any>(
+    collection: string,
+    keys: string[],
+    opts?: HttpOperationOptions,
+  ): Promise<HttpMGetResult<T>> {
+    if (keys.length > 10_000) {
+      throw new RangeError(`mget keys count (${keys.length}) exceeds maximum allowed limit (10000)`);
+    }
+    const path = `/v1/collections/${encodeURIComponent(collection)}/mget`;
+    const res = await this.requestJson<{
+      documents?: Record<string, T>;
+      results?: Array<{ _id: string; doc: T }>;
+      missing?: string[];
+    }>(path, "POST", { keys }, true, opts);
+    return {
+      documents: res.documents ?? {},
+      results: Array.isArray(res.results) ? res.results : [],
+      missing: Array.isArray(res.missing) ? res.missing : [],
+    };
   }
 
   public async collectionItemSet<T = any>(

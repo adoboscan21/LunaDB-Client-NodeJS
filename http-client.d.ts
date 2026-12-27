@@ -170,6 +170,14 @@ export interface HttpGetResult<T = any> {
     found: boolean;
     value: T | null;
 }
+export interface HttpMGetResult<T = any> {
+    documents: Record<string, T>;
+    results: Array<{
+        _id: string;
+        doc: T;
+    }>;
+    missing: string[];
+}
 export interface HttpTokenResult {
     token: string;
     username: string;
@@ -257,6 +265,7 @@ export declare class LunaDBHttpClient {
     collectionCreate(collection: string, opts?: HttpOperationOptions): Promise<void>;
     collectionDelete(collection: string, opts?: HttpOperationOptions): Promise<void>;
     collectionItemGet<T = any>(collection: string, key: string, opts?: HttpOperationOptions): Promise<HttpGetResult<T>>;
+    collectionItemGetMany<T = any>(collection: string, keys: string[], opts?: HttpOperationOptions): Promise<HttpMGetResult<T>>;
     collectionItemSet<T = any>(collection: string, doc: T, key?: string, opts?: HttpOperationOptions): Promise<T>;
     collectionItemUpdate<T = any>(collection: string, key: string, patch: HttpAtomicUpdateOperators<T> | Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
     collectionItemMutate<T = any>(collection: string, key: string, update: HttpAtomicUpdateOperators<T> | Record<string, any>, opts?: HttpMutateOptions): Promise<HttpMutateResult<T>>;

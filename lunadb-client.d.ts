@@ -73,6 +73,7 @@ export declare const MAX_BCRYPT_PASSWORD_BYTES = 72;
 export declare const MAX_STRING_LEN: number;
 export declare const MAX_BYTES_LEN: number;
 export declare const MAX_DELETE_KEYS_COUNT = 100000;
+export declare const MAX_MGET_KEYS = 10000;
 export declare const MAX_TOTAL_PAYLOAD_LEN: number;
 export declare function getStatusString(status: number): string;
 /** Logical error returned by the LunaDB server (status != OK), enriched with v2 structured error metadata when available. */
@@ -118,6 +119,16 @@ export interface GetResult<T = any> {
     found: boolean;
     message: string;
     value: T | null;
+}
+export interface MGetItem<T = any> {
+    _id: string;
+    doc: T;
+}
+export interface MGetResult<T = any> {
+    results: Array<MGetItem<T>>;
+    documents: Record<string, T>;
+    missing: string[];
+    message: string;
 }
 export interface MutationResult<T = any> {
     /** Server response message. */
@@ -369,6 +380,8 @@ export declare class Tx {
     private execute;
     /** Retrieves an item inside the transaction (Read-Your-Own-Writes). */
     collectionItemGet<T = any>(col: string, key: string, opts?: OperationOptions): Promise<GetResult<T>>;
+    /** Batch-fetches multiple items within the transaction (Read-Your-Own-Writes). */
+    collectionItemGetMany<T = any>(col: string, keys: string[], opts?: OperationOptions): Promise<MGetResult<T>>;
     collectionItemSet<T = any>(col: string, value: T, key?: string, opts?: OperationOptions): Promise<MutationResult<T>>;
     collectionItemSetMany<T extends Record<string, any> = any>(col: string, items: T[], opts?: OperationOptions): Promise<MutationResult>;
     collectionItemUpdate<T = any>(col: string, key: string, patch: Partial<T> | AtomicUpdateOperators<T> | Record<string, any>, opts?: OperationOptions): Promise<MutationResult<T>>;
@@ -476,6 +489,8 @@ export declare class LunaDBClient {
         patch: Partial<T> | Record<string, any>;
     }>, opts?: OperationOptions): Promise<MutationResult>;
     collectionItemGet<T = any>(col: string, key: string, opts?: OperationOptions): Promise<GetResult<T>>;
+    /** Batch-fetches up to MAX_MGET_KEYS documents over a single server snapshot. */
+    collectionItemGetMany<T = any>(col: string, keys: string[], opts?: OperationOptions): Promise<MGetResult<T>>;
     collectionItemDelete(col: string, key: string, opts?: OperationOptions): Promise<MutationResult>;
     collectionItemDeleteMany(col: string, keys: string[], opts?: OperationOptions): Promise<MutationResult>;
     /** Streams all documents in a collection (root only). */

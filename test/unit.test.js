@@ -2573,3 +2573,89 @@ test("Phase 0 v3: collectionItemSet unwraps document envelope + observes commit_
     certs.cleanup();
   }
 });
+
+test("Phase 1: L4 collectionItemGetMany, Tx.collectionItemGetMany, and HTTP/2 collectionItemGetMany", async () => {
+  const certs = generateSelfSignedCert();
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 40) {
+      await reader.readString();
+      const cnt = (await reader.readExact(4)).readUInt32LE(0);
+      for (let i = 0; i < cnt; i++) {
+        await reader.readString();
+      }
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(
+            BSON.serialize({
+              results: [{ _id: "k1", doc: { _id: "k1", v: 10 } }],
+              missing: ["k2"],
+            }),
+          ),
+        ),
+      );
+      return true;
+    }
+    if (cmd === 32) {
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-mget-1")));
+      return true;
+    }
+    if (cmd === 26) {
+      socket.write(encodeResp(STATUS_OK, "OK"));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 2,
+  });
+
+  try {
+    await client.connect();
+    const res = await client.collectionItemGetMany("items", ["k1", "k2"]);
+    assert.equal(res.results.length, 1);
+    assert.equal(res.documents.k1.v, 10);
+    assert.deepEqual(res.missing, ["k2"]);
+
+    const tx = await client.begin();
+    const txRes = await tx.collectionItemGetMany("items", ["k1", "k2"]);
+    assert.equal(txRes.results.length, 1);
+    assert.deepEqual(txRes.missing, ["k2"]);
+    await tx.commit();
+  } finally {
+    client.close();
+    await srv.close();
+    certs.cleanup();
+  }
+
+  let seenPath = "";
+  const edge = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    token: "v2.fake.tok",
+    fetch: async (url) => {
+      seenPath = new URL(url).pathname;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          documents: { k1: { _id: "k1", v: 42 } },
+          results: [{ _id: "k1", doc: { _id: "k1", v: 42 } }],
+          missing: ["k2"],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+  const eRes = await edge.collectionItemGetMany("items", ["k1", "k2"]);
+  assert.equal(seenPath, "/v1/collections/items/mget");
+  assert.equal(eRes.documents.k1.v, 42);
+  assert.deepEqual(eRes.missing, ["k2"]);
+});

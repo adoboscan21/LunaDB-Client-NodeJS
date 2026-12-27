@@ -44,6 +44,7 @@ const CMD_ANALYZE = 35;
 const CMD_COMPACT = 36;
 const CMD_COLLECTION_ITEM_MUTATE = 38;
 const CMD_WATCH = 39;
+const CMD_COLLECTION_ITEM_GET_MANY = 40;
 const WATCH_FRAME_EVENT = 1;
 const WATCH_FRAME_HEARTBEAT = 2;
 const WATCH_FRAME_END = 3;
@@ -85,6 +86,7 @@ export const MAX_BCRYPT_PASSWORD_BYTES = 72;
 export const MAX_STRING_LEN = 32 * 1024 * 1024; // 32 MB
 export const MAX_BYTES_LEN = 64 * 1024 * 1024; // 64 MB
 export const MAX_DELETE_KEYS_COUNT = 100000;
+export const MAX_MGET_KEYS = 10000;
 export const MAX_TOTAL_PAYLOAD_LEN = 160 * 1024 * 1024; // 160 MB
 const DEFAULT_POOL_SIZE = 100;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
@@ -1194,6 +1196,28 @@ export class Tx {
             value: this.client.deserializeBSON(res.data),
         };
     }
+    /** Batch-fetches multiple items within the transaction (Read-Your-Own-Writes). */
+    async collectionItemGetMany(col, keys, opts) {
+        if (keys.length > MAX_MGET_KEYS) {
+            throw new LunaDBProtocolError(`mget keys count (${keys.length}) exceeds maximum allowed limit (${MAX_MGET_KEYS})`);
+        }
+        const frame = buildFrame(CMD_COLLECTION_ITEM_GET_MANY, strArg(col, "collection"), keysArg(keys));
+        const res = await this.execute(frame, opts);
+        const decoded = res.data.length > 0
+            ? this.client.deserializeBSON(res.data)
+            : {};
+        const results = Array.isArray(decoded.results) ? decoded.results : [];
+        const documents = {};
+        for (const item of results) {
+            documents[item._id] = item.doc;
+        }
+        return {
+            results,
+            documents,
+            missing: Array.isArray(decoded.missing) ? decoded.missing : [],
+            message: res.message,
+        };
+    }
     async collectionItemSet(col, value, key = "", opts) {
         const frame = buildStr2BytesFrame(CMD_COLLECTION_ITEM_SET, col, "collection", key, "key", this.client.serializeBSON(value), "document");
         const res = await this.execute(frame, opts);
@@ -1390,6 +1414,7 @@ function isIdempotentReadCommand(cmd) {
     return (cmd === CMD_COLLECTION_LIST ||
         cmd === CMD_COLLECTION_INDEX_LIST ||
         cmd === CMD_COLLECTION_ITEM_GET ||
+        cmd === CMD_COLLECTION_ITEM_GET_MANY ||
         cmd === CMD_COLLECTION_ITEM_LIST ||
         cmd === CMD_COLLECTION_QUERY ||
         cmd === CMD_COLLECTION_SCHEMA_GET);
@@ -2199,6 +2224,29 @@ export class LunaDBClient {
                 value: this.deserializeBSON(r.data),
             };
         }, opts, true);
+    }
+    /** Batch-fetches up to MAX_MGET_KEYS documents over a single server snapshot. */
+    async collectionItemGetMany(col, keys, opts) {
+        if (keys.length > MAX_MGET_KEYS) {
+            throw new LunaDBProtocolError(`mget keys count (${keys.length}) exceeds maximum allowed limit (${MAX_MGET_KEYS})`);
+        }
+        const frame = buildFrame(CMD_COLLECTION_ITEM_GET_MANY, strArg(col, "collection"), keysArg(keys));
+        return this.execute(frame, (r) => {
+            const decoded = r.data.length > 0
+                ? this.deserializeBSON(r.data)
+                : {};
+            const results = Array.isArray(decoded.results) ? decoded.results : [];
+            const documents = {};
+            for (const item of results) {
+                documents[item._id] = item.doc;
+            }
+            return {
+                results,
+                documents,
+                missing: Array.isArray(decoded.missing) ? decoded.missing : [],
+                message: r.message,
+            };
+        }, opts);
     }
     async collectionItemDelete(col, key, opts) {
         return this.execute(buildStr2Frame(CMD_COLLECTION_ITEM_DELETE, col, "collection", key, "key"), (r) => ({ message: r.message }), opts);

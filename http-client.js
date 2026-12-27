@@ -316,6 +316,18 @@ export class LunaDBHttpClient {
         const res = await this.requestJson("/v1/rpc", "POST", { op: "get", collection, key }, true, opts);
         return { found: Boolean(res.found), value: res.found ? (res.value ?? null) : null };
     }
+    async collectionItemGetMany(collection, keys, opts) {
+        if (keys.length > 10_000) {
+            throw new RangeError(`mget keys count (${keys.length}) exceeds maximum allowed limit (10000)`);
+        }
+        const path = `/v1/collections/${encodeURIComponent(collection)}/mget`;
+        const res = await this.requestJson(path, "POST", { keys }, true, opts);
+        return {
+            documents: res.documents ?? {},
+            results: Array.isArray(res.results) ? res.results : [],
+            missing: Array.isArray(res.missing) ? res.missing : [],
+        };
+    }
     async collectionItemSet(collection, doc, key = "", opts) {
         const res = await this.requestJson("/v1/rpc", "POST", { op: "set", collection, key, doc }, true, opts);
         return res.value;
