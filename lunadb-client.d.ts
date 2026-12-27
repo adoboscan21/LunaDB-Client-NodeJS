@@ -193,6 +193,31 @@ export interface LookupClause {
     limit?: number;
     lookups?: LookupClause[];
 }
+export interface RollupMetricSpec {
+    alias: string;
+    func: "count" | "sum" | "avg" | "min" | "max";
+    field: string;
+}
+export interface RollupSpec {
+    id?: number;
+    name: string;
+    group_by?: string[];
+    metrics: RollupMetricSpec[];
+    partial_filter?: Record<string, any>;
+    support_index_ids?: Record<string, number>;
+    owned_support_indexes?: string[];
+    state?: "building" | "ready";
+    created_at?: Date | string;
+}
+export interface RollupQueryRequest {
+    filter?: Record<string, any>;
+    having?: Record<string, any>;
+    order_by?: OrderByClause[];
+    limit?: number;
+    offset?: number;
+    min_lsn?: number;
+    read_preference?: ReadPreference;
+}
 export interface TextSearchClause {
     query: string;
     index?: string;
@@ -496,6 +521,14 @@ export declare class LunaDBClient {
     collectionItemGet<T = any>(col: string, key: string, opts?: OperationOptions): Promise<GetResult<T>>;
     /** Batch-fetches up to MAX_MGET_KEYS documents over a single server snapshot. */
     collectionItemGetMany<T = any>(col: string, keys: string[], opts?: OperationOptions): Promise<MGetResult<T>>;
+    /** Deletes a rollup and any owned MIN/MAX support indexes (CMD_ROLLUP_DELETE = 43). */
+    rollupDelete(col: string, rollupName: string, opts?: OperationOptions): Promise<MutationResult>;
+    /** Creates a synchronous ACID incremental rollup (CMD_ROLLUP_CREATE = 41). */
+    rollupCreate(col: string, spec: RollupSpec, opts?: OperationOptions): Promise<RollupSpec>;
+    /** Lists all rollups defined on a collection (CMD_ROLLUP_LIST = 42). */
+    rollupList(col: string, opts?: OperationOptions): Promise<RollupSpec[]>;
+    /** Queries a materialized rollup (CMD_ROLLUP_QUERY = 44). */
+    rollupQuery<T = Record<string, any>>(col: string, rollupName: string, req?: RollupQueryRequest, opts?: OperationOptions): Promise<T[]>;
     collectionItemDelete(col: string, key: string, opts?: OperationOptions): Promise<MutationResult>;
     collectionItemDeleteMany(col: string, keys: string[], opts?: OperationOptions): Promise<MutationResult>;
     /** Streams all documents in a collection (root only). */

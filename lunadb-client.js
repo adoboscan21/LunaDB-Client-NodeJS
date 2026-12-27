@@ -45,6 +45,10 @@ const CMD_COMPACT = 36;
 const CMD_COLLECTION_ITEM_MUTATE = 38;
 const CMD_WATCH = 39;
 const CMD_COLLECTION_ITEM_GET_MANY = 40;
+const CMD_ROLLUP_CREATE = 41;
+const CMD_ROLLUP_LIST = 42;
+const CMD_ROLLUP_DELETE = 43;
+const CMD_ROLLUP_QUERY = 44;
 const WATCH_FRAME_EVENT = 1;
 const WATCH_FRAME_HEARTBEAT = 2;
 const WATCH_FRAME_END = 3;
@@ -2246,6 +2250,36 @@ export class LunaDBClient {
                 missing: Array.isArray(decoded.missing) ? decoded.missing : [],
                 message: r.message,
             };
+        }, opts);
+    }
+    /** Deletes a rollup and any owned MIN/MAX support indexes (CMD_ROLLUP_DELETE = 43). */
+    async rollupDelete(col, rollupName, opts) {
+        return this.execute(buildStr2Frame(CMD_ROLLUP_DELETE, col, "collection", rollupName, "rollup name"), (r) => ({ message: r.message }), opts);
+    }
+    /** Creates a synchronous ACID incremental rollup (CMD_ROLLUP_CREATE = 41). */
+    async rollupCreate(col, spec, opts) {
+        const specBytes = Buffer.from(BSON.serialize(spec));
+        return this.execute(buildFrame(CMD_ROLLUP_CREATE, strArg(col, "collection"), bytesArg(specBytes)), (r) => r.data.length > 0
+            ? this.deserializeBSON(r.data)
+            : { name: spec.name, metrics: spec.metrics }, opts);
+    }
+    /** Lists all rollups defined on a collection (CMD_ROLLUP_LIST = 42). */
+    async rollupList(col, opts) {
+        return this.execute(buildFrame(CMD_ROLLUP_LIST, strArg(col, "collection")), (r) => {
+            if (r.data.length === 0)
+                return [];
+            const env = this.deserializeBSON(r.data);
+            return Array.isArray(env.rollups) ? env.rollups : [];
+        }, opts);
+    }
+    /** Queries a materialized rollup (CMD_ROLLUP_QUERY = 44). */
+    async rollupQuery(col, rollupName, req = {}, opts) {
+        const qBytes = Buffer.from(BSON.serialize(req));
+        return this.execute(buildFrame(CMD_ROLLUP_QUERY, strArg(col, "collection"), strArg(rollupName, "rollup name"), bytesArg(qBytes)), (r) => {
+            if (r.data.length === 0)
+                return [];
+            const env = this.deserializeBSON(r.data);
+            return Array.isArray(env.results) ? env.results : [];
         }, opts);
     }
     async collectionItemDelete(col, key, opts) {

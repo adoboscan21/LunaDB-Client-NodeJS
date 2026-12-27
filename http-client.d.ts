@@ -147,6 +147,34 @@ export interface HttpLookupClause {
     limit?: number;
     lookups?: HttpLookupClause[];
 }
+export interface HttpRollupMetricSpec {
+    alias: string;
+    func: "count" | "sum" | "avg" | "min" | "max";
+    field: string;
+}
+export interface HttpRollupSpec {
+    id?: number;
+    name: string;
+    group_by?: string[];
+    metrics: HttpRollupMetricSpec[];
+    partial_filter?: Record<string, any>;
+    support_index_ids?: Record<string, number>;
+    owned_support_indexes?: string[];
+    state?: "building" | "ready";
+    created_at?: string;
+}
+export interface HttpRollupQueryRequest {
+    filter?: Record<string, any>;
+    having?: Record<string, any>;
+    order_by?: Array<{
+        field: string;
+        direction: "asc" | "desc";
+    }>;
+    limit?: number;
+    offset?: number;
+    min_lsn?: number;
+    read_preference?: HttpReadPreference;
+}
 export interface HttpQuery {
     filter?: Record<string, any>;
     search?: HttpTextSearchClause;
@@ -275,6 +303,10 @@ export declare class LunaDBHttpClient {
     collectionDelete(collection: string, opts?: HttpOperationOptions): Promise<void>;
     collectionItemGet<T = any>(collection: string, key: string, opts?: HttpOperationOptions): Promise<HttpGetResult<T>>;
     collectionItemGetMany<T = any>(collection: string, keys: string[], opts?: HttpOperationOptions): Promise<HttpMGetResult<T>>;
+    rollupCreate(collection: string, spec: HttpRollupSpec, opts?: HttpOperationOptions): Promise<HttpRollupSpec>;
+    rollupList(collection: string, opts?: HttpOperationOptions): Promise<HttpRollupSpec[]>;
+    rollupDelete(collection: string, rollupName: string, opts?: HttpOperationOptions): Promise<void>;
+    rollupQuery<T = Record<string, any>>(collection: string, rollupName: string, req?: HttpRollupQueryRequest, opts?: HttpOperationOptions): Promise<T[]>;
     collectionItemSet<T = any>(collection: string, doc: T, key?: string, opts?: HttpOperationOptions): Promise<T>;
     collectionItemUpdate<T = any>(collection: string, key: string, patch: HttpAtomicUpdateOperators<T> | Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
     collectionItemMutate<T = any>(collection: string, key: string, update: HttpAtomicUpdateOperators<T> | Record<string, any>, opts?: HttpMutateOptions): Promise<HttpMutateResult<T>>;

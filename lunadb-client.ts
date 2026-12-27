@@ -63,6 +63,10 @@ const CMD_COMPACT = 36;
 const CMD_COLLECTION_ITEM_MUTATE = 38;
 const CMD_WATCH = 39;
 const CMD_COLLECTION_ITEM_GET_MANY = 40;
+const CMD_ROLLUP_CREATE = 41;
+const CMD_ROLLUP_LIST = 42;
+const CMD_ROLLUP_DELETE = 43;
+const CMD_ROLLUP_QUERY = 44;
 
 const WATCH_FRAME_EVENT = 1;
 const WATCH_FRAME_HEARTBEAT = 2;
@@ -465,6 +469,34 @@ export interface LookupClause {
   order_by?: OrderByClause[];
   limit?: number;
   lookups?: LookupClause[];
+}
+
+export interface RollupMetricSpec {
+  alias: string;
+  func: "count" | "sum" | "avg" | "min" | "max";
+  field: string;
+}
+
+export interface RollupSpec {
+  id?: number;
+  name: string;
+  group_by?: string[];
+  metrics: RollupMetricSpec[];
+  partial_filter?: Record<string, any>;
+  support_index_ids?: Record<string, number>;
+  owned_support_indexes?: string[];
+  state?: "building" | "ready";
+  created_at?: Date | string;
+}
+
+export interface RollupQueryRequest {
+  filter?: Record<string, any>;
+  having?: Record<string, any>;
+  order_by?: OrderByClause[];
+  limit?: number;
+  offset?: number;
+  min_lsn?: number;
+  read_preference?: ReadPreference;
 }
 
 export interface TextSearchClause {
@@ -3274,6 +3306,82 @@ export class LunaDBClient {
           missing: Array.isArray(decoded.missing) ? decoded.missing : [],
           message: r.message,
         };
+      },
+      opts,
+    );
+  }
+
+  /** Deletes a rollup and any owned MIN/MAX support indexes (CMD_ROLLUP_DELETE = 43). */
+  public async rollupDelete(
+    col: string,
+    rollupName: string,
+    opts?: OperationOptions,
+  ): Promise<MutationResult> {
+    return this.execute(
+      buildStr2Frame(
+        CMD_ROLLUP_DELETE,
+        col,
+        "collection",
+        rollupName,
+        "rollup name",
+      ),
+      (r) => ({ message: r.message }),
+      opts,
+    );
+  }
+
+  /** Creates a synchronous ACID incremental rollup (CMD_ROLLUP_CREATE = 41). */
+  public async rollupCreate(
+    col: string,
+    spec: RollupSpec,
+    opts?: OperationOptions,
+  ): Promise<RollupSpec> {
+    const specBytes = Buffer.from(BSON.serialize(spec as any));
+    return this.execute(
+      buildFrame(CMD_ROLLUP_CREATE, strArg(col, "collection"), bytesArg(specBytes)),
+      (r) =>
+        r.data.length > 0
+          ? this.deserializeBSON<RollupSpec>(r.data)
+          : ({ name: spec.name, metrics: spec.metrics } as RollupSpec),
+      opts,
+    );
+  }
+
+  /** Lists all rollups defined on a collection (CMD_ROLLUP_LIST = 42). */
+  public async rollupList(
+    col: string,
+    opts?: OperationOptions,
+  ): Promise<RollupSpec[]> {
+    return this.execute(
+      buildFrame(CMD_ROLLUP_LIST, strArg(col, "collection")),
+      (r) => {
+        if (r.data.length === 0) return [];
+        const env = this.deserializeBSON<{ rollups?: RollupSpec[] }>(r.data);
+        return Array.isArray(env.rollups) ? env.rollups : [];
+      },
+      opts,
+    );
+  }
+
+  /** Queries a materialized rollup (CMD_ROLLUP_QUERY = 44). */
+  public async rollupQuery<T = Record<string, any>>(
+    col: string,
+    rollupName: string,
+    req: RollupQueryRequest = {},
+    opts?: OperationOptions,
+  ): Promise<T[]> {
+    const qBytes = Buffer.from(BSON.serialize(req as any));
+    return this.execute(
+      buildFrame(
+        CMD_ROLLUP_QUERY,
+        strArg(col, "collection"),
+        strArg(rollupName, "rollup name"),
+        bytesArg(qBytes),
+      ),
+      (r) => {
+        if (r.data.length === 0) return [];
+        const env = this.deserializeBSON<{ results?: T[] }>(r.data);
+        return Array.isArray(env.results) ? env.results : [];
       },
       opts,
     );

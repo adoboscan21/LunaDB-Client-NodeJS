@@ -2736,3 +2736,112 @@ test("Phase 4: nested 2-level LookupClause with filter, projection, order_by, an
   assert.equal(capturedHttpBody.query.lookups[0].from, "orders");
   assert.equal(capturedHttpBody.query.lookups[0].lookups[0].as, "items");
 });
+
+test("Phase 5B: Rollups L4 (opcodes 41-44) and pure-ESM HTTP REST CRUD/query with causal headers", async () => {
+  const certs = generateSelfSignedCert();
+  let capturedSpec = null;
+  let capturedQuery = null;
+  let deleted = null;
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 41) {
+      const col = await reader.readString();
+      const specBuf = await reader.readBytes();
+      capturedSpec = { col, spec: BSON.deserialize(specBuf) };
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ ...capturedSpec.spec, id: 5, state: "ready" }))));
+      return true;
+    }
+    if (cmd === 42) {
+      await reader.readString();
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ rollups: [{ id: 5, name: "rev_by_day", state: "ready", metrics: [{ alias: "cnt", func: "count", field: "*" }] }] }))));
+      return true;
+    }
+    if (cmd === 44) {
+      const col = await reader.readString();
+      const name = await reader.readString();
+      const qBuf = await reader.readBytes();
+      capturedQuery = { col, name, req: BSON.deserialize(qBuf) };
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ results: [{ day: "2026-12-27", cnt: 9 }] }))));
+      return true;
+    }
+    if (cmd === 43) {
+      const col = await reader.readString();
+      const name = await reader.readString();
+      deleted = { col, name };
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.alloc(0)));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+  });
+  try {
+    await client.connect();
+    const created = await client.rollupCreate("sales", {
+      name: "rev_by_day",
+      group_by: ["day"],
+      metrics: [{ alias: "cnt", func: "count", field: "*" }],
+    });
+    assert.equal(created.id, 5);
+    assert.equal(created.state, "ready");
+    assert.equal(capturedSpec.col, "sales");
+
+    const list = await client.rollupList("sales");
+    assert.equal(list.length, 1);
+    assert.equal(list[0].name, "rev_by_day");
+
+    const rows = await client.rollupQuery("sales", "rev_by_day", {
+      having: { cnt: { $gte: 1 } },
+      limit: 5,
+    });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].day, "2026-12-27");
+    assert.equal(capturedQuery.name, "rev_by_day");
+
+    await client.rollupDelete("sales", "rev_by_day");
+    assert.deepEqual(deleted, { col: "sales", name: "rev_by_day" });
+  } finally {
+    client.close();
+    await srv.close();
+    certs.cleanup();
+  }
+
+  const calls = [];
+  const edge = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    token: "v2.fake.tok",
+    fetch: async (url, init) => {
+      const headers = init.headers || {};
+      calls.push({ url: String(url), method: init.method, pref: headers["X-LunaDB-Read-Preference"], minLsn: headers["X-LunaDB-Min-LSN"] });
+      if (init.method === "POST" && String(url).endsWith("/rollups")) {
+        return new Response(JSON.stringify({ ok: true, rollup: { id: 5, name: "rev_by_day", state: "ready", metrics: [] } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (init.method === "GET" && String(url).endsWith("/rollups")) {
+        return new Response(JSON.stringify({ ok: true, rollups: [{ id: 5, name: "rev_by_day", state: "ready", metrics: [] }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (init.method === "POST" && String(url).endsWith("/query")) {
+        return new Response(JSON.stringify({ ok: true, results: [{ day: "2026-12-27", cnt: 9 }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  edge.observeLsn(55);
+  const hc = await edge.rollupCreate("sales", { name: "rev_by_day", metrics: [{ alias: "cnt", func: "count", field: "*" }] });
+  assert.equal(hc.state, "ready");
+  const hl = await edge.rollupList("sales");
+  assert.equal(hl.length, 1);
+  const hq = await edge.rollupQuery("sales", "rev_by_day", {}, { readPreference: "secondaryPreferred" });
+  assert.equal(hq[0].cnt, 9);
+  assert.equal(calls[2].pref, "secondaryPreferred");
+  assert.equal(calls[2].minLsn, "55");
+  await edge.rollupDelete("sales", "rev_by_day");
+  assert.equal(calls[3].method, "DELETE");
+});

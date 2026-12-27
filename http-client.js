@@ -197,7 +197,11 @@ export class LunaDBHttpClient {
                 headers["Authorization"] = this.buildAuthHeader();
             }
             const isReadReq = path === "/v1/query" ||
-                (path === "/v1/rpc" && (body?.op === "get" || body?.op === "query"));
+                (path.startsWith("/v1/collections/") &&
+                    (path.endsWith("/mget") ||
+                        (path.includes("/rollups/") && path.endsWith("/query")))) ||
+                (path === "/v1/rpc" &&
+                    (body?.op === "get" || body?.op === "mget" || body?.op === "query"));
             if (isReadReq) {
                 const qObj = body?.query;
                 const effPref = opts?.readPreference ??
@@ -327,6 +331,25 @@ export class LunaDBHttpClient {
             results: Array.isArray(res.results) ? res.results : [],
             missing: Array.isArray(res.missing) ? res.missing : [],
         };
+    }
+    async rollupCreate(collection, spec, opts) {
+        const path = `/v1/collections/${encodeURIComponent(collection)}/rollups`;
+        const res = await this.requestJson(path, "POST", spec, true, opts);
+        return res.rollup;
+    }
+    async rollupList(collection, opts) {
+        const path = `/v1/collections/${encodeURIComponent(collection)}/rollups`;
+        const res = await this.requestJson(path, "GET", undefined, true, opts);
+        return Array.isArray(res.rollups) ? res.rollups : [];
+    }
+    async rollupDelete(collection, rollupName, opts) {
+        const path = `/v1/collections/${encodeURIComponent(collection)}/rollups/${encodeURIComponent(rollupName)}`;
+        await this.requestJson(path, "DELETE", undefined, true, opts);
+    }
+    async rollupQuery(collection, rollupName, req = {}, opts) {
+        const path = `/v1/collections/${encodeURIComponent(collection)}/rollups/${encodeURIComponent(rollupName)}/query`;
+        const res = await this.requestJson(path, "POST", req, true, opts);
+        return Array.isArray(res.results) ? res.results : [];
     }
     async collectionItemSet(collection, doc, key = "", opts) {
         const res = await this.requestJson("/v1/rpc", "POST", { op: "set", collection, key, doc }, true, opts);

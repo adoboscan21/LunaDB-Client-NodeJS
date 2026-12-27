@@ -162,6 +162,34 @@ export interface HttpLookupClause {
   lookups?: HttpLookupClause[];
 }
 
+export interface HttpRollupMetricSpec {
+  alias: string;
+  func: "count" | "sum" | "avg" | "min" | "max";
+  field: string;
+}
+
+export interface HttpRollupSpec {
+  id?: number;
+  name: string;
+  group_by?: string[];
+  metrics: HttpRollupMetricSpec[];
+  partial_filter?: Record<string, any>;
+  support_index_ids?: Record<string, number>;
+  owned_support_indexes?: string[];
+  state?: "building" | "ready";
+  created_at?: string;
+}
+
+export interface HttpRollupQueryRequest {
+  filter?: Record<string, any>;
+  having?: Record<string, any>;
+  order_by?: Array<{ field: string; direction: "asc" | "desc" }>;
+  limit?: number;
+  offset?: number;
+  min_lsn?: number;
+  read_preference?: HttpReadPreference;
+}
+
 export interface HttpQuery {
   filter?: Record<string, any>;
   search?: HttpTextSearchClause;
@@ -427,7 +455,7 @@ export class LunaDBHttpClient {
 
   private async requestJson<T = any>(
     path: string,
-    method: "GET" | "POST" | "PATCH",
+    method: "GET" | "POST" | "PATCH" | "DELETE",
     body?: Record<string, any>,
     requireAuth: boolean = true,
     opts?: HttpOperationOptions,
@@ -459,7 +487,11 @@ export class LunaDBHttpClient {
       }
       const isReadReq =
         path === "/v1/query" ||
-        (path === "/v1/rpc" && (body?.op === "get" || body?.op === "query"));
+        (path.startsWith("/v1/collections/") &&
+          (path.endsWith("/mget") ||
+            (path.includes("/rollups/") && path.endsWith("/query")))) ||
+        (path === "/v1/rpc" &&
+          (body?.op === "get" || body?.op === "mget" || body?.op === "query"));
       if (isReadReq) {
         const qObj = body?.query as Record<string, any> | undefined;
         const effPref: HttpReadPreference =
@@ -655,6 +687,63 @@ export class LunaDBHttpClient {
       results: Array.isArray(res.results) ? res.results : [],
       missing: Array.isArray(res.missing) ? res.missing : [],
     };
+  }
+
+  public async rollupCreate(
+    collection: string,
+    spec: HttpRollupSpec,
+    opts?: HttpOperationOptions,
+  ): Promise<HttpRollupSpec> {
+    const path = `/v1/collections/${encodeURIComponent(collection)}/rollups`;
+    const res = await this.requestJson<{ rollup: HttpRollupSpec }>(
+      path,
+      "POST",
+      spec as unknown as Record<string, any>,
+      true,
+      opts,
+    );
+    return res.rollup;
+  }
+
+  public async rollupList(
+    collection: string,
+    opts?: HttpOperationOptions,
+  ): Promise<HttpRollupSpec[]> {
+    const path = `/v1/collections/${encodeURIComponent(collection)}/rollups`;
+    const res = await this.requestJson<{ rollups?: HttpRollupSpec[] }>(
+      path,
+      "GET",
+      undefined,
+      true,
+      opts,
+    );
+    return Array.isArray(res.rollups) ? res.rollups : [];
+  }
+
+  public async rollupDelete(
+    collection: string,
+    rollupName: string,
+    opts?: HttpOperationOptions,
+  ): Promise<void> {
+    const path = `/v1/collections/${encodeURIComponent(collection)}/rollups/${encodeURIComponent(rollupName)}`;
+    await this.requestJson(path, "DELETE", undefined, true, opts);
+  }
+
+  public async rollupQuery<T = Record<string, any>>(
+    collection: string,
+    rollupName: string,
+    req: HttpRollupQueryRequest = {},
+    opts?: HttpOperationOptions,
+  ): Promise<T[]> {
+    const path = `/v1/collections/${encodeURIComponent(collection)}/rollups/${encodeURIComponent(rollupName)}/query`;
+    const res = await this.requestJson<{ results?: T[] }>(
+      path,
+      "POST",
+      req as unknown as Record<string, any>,
+      true,
+      opts,
+    );
+    return Array.isArray(res.results) ? res.results : [];
   }
 
   public async collectionItemSet<T = any>(
