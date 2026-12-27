@@ -16,11 +16,11 @@ import {
 export { Binary, Double, Int32, Long, Timestamp };
 export type { DeserializeOptions, SerializeOptions };
 
-// --- Protocol Command Opcodes (1..27) matching LunaDB internal/protocol/protocol.go ---
+// --- Protocol Command Opcodes (1..39) matching LunaDB internal/protocol/protocol.go ---
 const CMD_COLLECTION_CREATE = 1;
 const CMD_COLLECTION_DELETE = 2;
 const CMD_COLLECTION_LIST = 3;
-const CMD_COLLECTION_INDEX_CREATE = 4;
+// opcode 4 reserved (removed legacy CMD_COLLECTION_INDEX_CREATE)
 const CMD_COLLECTION_INDEX_DELETE = 5;
 const CMD_COLLECTION_INDEX_LIST = 6;
 
@@ -31,7 +31,7 @@ const CMD_COLLECTION_ITEM_DELETE = 10;
 const CMD_COLLECTION_ITEM_LIST = 11;
 const CMD_COLLECTION_QUERY = 12;
 const CMD_COLLECTION_ITEM_DELETE_MANY = 13;
-const CMD_COLLECTION_ITEM_UPDATE = 14;
+// opcode 14 reserved (removed legacy CMD_COLLECTION_ITEM_UPDATE)
 const CMD_COLLECTION_ITEM_UPDATE_MANY = 15;
 const CMD_COLLECTION_UPDATE_WHERE = 16;
 const CMD_COLLECTION_DELETE_WHERE = 17;
@@ -46,11 +46,11 @@ const CMD_USER_DELETE = 22;
 const CMD_BACKUP = 23;
 const CMD_RESTORE = 24;
 
-const CMD_BEGIN = 25;
+// opcode 25 reserved (removed legacy CMD_BEGIN)
 const CMD_COMMIT = 26;
 const CMD_ROLLBACK = 27;
 
-// --- Protocol v2 Additive Opcodes (28..36) ---
+// --- Protocol v3 Canonical Opcodes (28..39) ---
 const CMD_HELLO = 28;
 const CMD_INDEX_CREATE_EX = 29;
 const CMD_COLLECTION_SCHEMA_SET = 30;
@@ -60,7 +60,6 @@ const CMD_AUTH_TOKEN = 33;
 const CMD_TOKEN_ISSUE = 34;
 const CMD_ANALYZE = 35;
 const CMD_COMPACT = 36;
-const CMD_REPL_STREAM = 37;
 const CMD_COLLECTION_ITEM_MUTATE = 38;
 const CMD_WATCH = 39;
 
@@ -150,7 +149,6 @@ export const DEFAULT_PORT = 5876;
 // --- Protocol Safety Limits matching LunaDB internal/protocol/protocol.go ---
 export const MAX_AUTH_FIELD_LEN = 1024;
 export const MAX_TOKEN_FIELD_LEN = 4096;
-export const MAX_HELLO_PAYLOAD_LEN = 64 * 1024;
 export const MAX_BCRYPT_PASSWORD_BYTES = 72;
 export const MAX_STRING_LEN = 32 * 1024 * 1024; // 32 MB
 export const MAX_BYTES_LEN = 64 * 1024 * 1024; // 64 MB
@@ -355,9 +353,7 @@ export interface GetResult<T = any> {
 }
 
 export interface MutationResult<T = any> {
-  /** Server response message (kept in PascalCase for backwards compatibility). */
-  Message: string;
-  /** Lowercase alias of Message. */
+  /** Server response message. */
   message: string;
   /** Decoded BSON document returned by commands such as update or Tx set, when present. */
   data?: T;
@@ -399,7 +395,7 @@ export interface MutateResult<T = any> {
   message: string;
 }
 
-function extractCommitLsnFromResponse(message: string, data?: Buffer): number | undefined {
+function extractCommitLsnFromResponse(data?: Buffer): number | undefined {
   if (data && data.length >= 5) {
     try {
       const parsed = BSON.deserialize(data, { promoteLongs: true }) as Record<string, any>;
@@ -413,17 +409,26 @@ function extractCommitLsnFromResponse(message: string, data?: Buffer): number | 
       // ignore non-BSON payload
     }
   }
-  const idx = message.lastIndexOf("[lsn=");
-  if (idx >= 0) {
-    const end = message.indexOf("]", idx + 5);
-    if (end > idx + 5) {
-      const n = Number(message.slice(idx + 5, end));
-      if (Number.isFinite(n) && n > 0) {
-        return n;
-      }
+  return undefined;
+}
+
+function normalizePatchToMutateUpdate(patch: Record<string, any>): Record<string, any> {
+  if (!patch || typeof patch !== "object") {
+    throw new TypeError("patch must be an object");
+  }
+  for (const k of Object.keys(patch)) {
+    if (k.startsWith("$")) {
+      return patch;
     }
   }
-  return undefined;
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (k === "_id" || k === "created_at" || k === "updated_at") {
+      continue;
+    }
+    clean[k] = v;
+  }
+  return { $set: clean };
 }
 
 export interface OrderByClause {
@@ -807,7 +812,6 @@ type FrameArg =
   | { kind: "keys"; value: string[] };
 
 const EMPTY_BUFFER = Buffer.alloc(0);
-const FRAME_BEGIN = Buffer.from([CMD_BEGIN]);
 const FRAME_COMMIT = Buffer.from([CMD_COMMIT]);
 const FRAME_ROLLBACK = Buffer.from([CMD_ROLLBACK]);
 const FRAME_COLLECTION_LIST = Buffer.from([CMD_COLLECTION_LIST]);
@@ -1297,9 +1301,9 @@ class LunaDBConnection {
         sock.setNoDelay(true);
         try {
           const helloDoc: Record<string, any> = {
-            protocol_version: 2,
+            protocol_version: 3,
             client_name: "LunaDB-Client-NodeJS",
-            client_version: "3.0.0",
+            client_version: "3.2.0",
             capabilities: [
               "structured_errors",
               "index_v2",
@@ -1772,9 +1776,23 @@ export class Tx {
       "document",
     );
     const res = await this.execute(frame, opts);
-    const data =
-      res.data.length > 0 ? this.client.deserializeBSON<T>(res.data) : undefined;
-    return { Message: res.message, message: res.message, data };
+    let data: T | undefined;
+    let commitLsn: number | undefined;
+    if (res.data.length > 0) {
+      const decoded = this.client.deserializeBSON<{
+        document?: T;
+        commit_lsn?: number | bigint;
+      }>(res.data);
+      if (decoded.document !== undefined) {
+        data = decoded.document;
+      } else {
+        data = decoded as unknown as T;
+      }
+      if (decoded.commit_lsn !== undefined && Number(decoded.commit_lsn) > 0) {
+        commitLsn = Number(decoded.commit_lsn);
+      }
+    }
+    return { message: res.message, data, commitLsn };
   }
 
   public async collectionItemSetMany<T extends Record<string, any> = any>(
@@ -1790,7 +1808,7 @@ export class Tx {
       "items",
     );
     const res = await this.execute(frame, opts);
-    return { Message: res.message, message: res.message };
+    return { message: res.message };
   }
 
   public async collectionItemUpdate<T = any>(
@@ -1798,18 +1816,20 @@ export class Tx {
     key: string,
     patch: Partial<T> | AtomicUpdateOperators<T> | Record<string, any>,
     opts?: OperationOptions,
-  ): Promise<MutationResult> {
-    const frame = buildStr2BytesFrame(
-      CMD_COLLECTION_ITEM_UPDATE,
-      col,
-      "collection",
-      key,
-      "key",
-      this.client.serializeBSON(patch as any),
-      "patch",
-    );
-    const res = await this.execute(frame, opts);
-    return { Message: res.message, message: res.message, commitLsn: extractCommitLsnFromResponse(res.message) };
+  ): Promise<MutationResult<T>> {
+    const upd = normalizePatchToMutateUpdate(patch as Record<string, any>);
+    const res = await this.collectionItemMutate<T>(col, key, upd, {
+      ...opts,
+      returnDocument: "after",
+    });
+    if (!res.matched) {
+      throw new LunaDBError(STATUS_NOT_FOUND, "NOT FOUND", { code: "ERR_NOT_FOUND" });
+    }
+    return {
+      message: res.message,
+      data: res.value ?? undefined,
+      commitLsn: res.commitLsn,
+    };
   }
 
   public async collectionItemMutate<T = any>(
@@ -1846,7 +1866,7 @@ export class Tx {
     const lsn =
       decoded.commit_lsn !== undefined && Number(decoded.commit_lsn) > 0
         ? Number(decoded.commit_lsn)
-        : extractCommitLsnFromResponse(res.message);
+        : undefined;
     return {
       matched: Boolean(decoded.matched),
       modified: Boolean(decoded.modified),
@@ -1872,7 +1892,7 @@ export class Tx {
       "items",
     );
     const res = await this.execute(frame, opts);
-    return { Message: res.message, message: res.message };
+    return { message: res.message };
   }
 
   public async collectionItemDelete(
@@ -1888,7 +1908,7 @@ export class Tx {
       "key",
     );
     const res = await this.execute(frame, opts);
-    return { Message: res.message, message: res.message };
+    return { message: res.message };
   }
 
   public async collectionItemDeleteMany(
@@ -1902,7 +1922,46 @@ export class Tx {
       keysArg(keys),
     );
     const res = await this.execute(frame, opts);
-    return { Message: res.message, message: res.message };
+    return { message: res.message };
+  }
+
+  public async collectionQuery<T = any>(
+    col: string,
+    query: Query,
+    opts?: OperationOptions,
+  ): Promise<T> {
+    const page = await this.collectionQueryPage<T>(col, query, opts);
+    return page.results;
+  }
+
+  /** Executes a structured query inside the transaction (Read-Your-Own-Writes). */
+  public async collectionQueryPage<T = any>(
+    col: string,
+    query: Query,
+    opts?: OperationOptions,
+  ): Promise<QueryPageResult<T>> {
+    const frame = buildStrBytesFrame(
+      CMD_COLLECTION_QUERY,
+      col,
+      "collection",
+      this.client.serializeBSON(query),
+      "query",
+    );
+    const res = await this.execute(frame, opts);
+    const decoded = this.client.deserializeBSON<{
+      results?: any;
+      next_cursor?: string;
+    }>(res.data);
+    const results =
+      decoded.results === null || decoded.results === undefined
+        ? ([] as unknown as T)
+        : (decoded.results as T);
+    const nextCursor =
+      typeof decoded.next_cursor === "string" &&
+      decoded.next_cursor.length > 0
+        ? decoded.next_cursor
+        : null;
+    return { results, nextCursor };
   }
 
   public async collectionUpdateWhere<T = any>(
@@ -1918,7 +1977,7 @@ export class Tx {
       bytesArg(this.client.serializeBSON(patch as any), "patch"),
     );
     const res = await this.execute(frame, opts);
-    return { Message: res.message, message: res.message };
+    return { message: res.message };
   }
 
   public async collectionDeleteWhere(
@@ -1932,12 +1991,12 @@ export class Tx {
       bytesArg(this.client.serializeBSON(query), "query"),
     );
     const res = await this.execute(frame, opts);
-    return { Message: res.message, message: res.message };
+    return { message: res.message };
   }
 
   public async rollback(opts?: OperationOptions): Promise<MutationResult> {
     if (this.closed) {
-      return { Message: "Already closed", message: "Already closed" };
+      return { message: "Already closed" };
     }
     this.closed = true;
 
@@ -1973,18 +2032,8 @@ export class Tx {
       throw parseServerError(res.status, res.message, res.data);
     }
     this.client.release(this.conn);
-    let commitLsn = extractCommitLsnFromResponse(res.message);
-    if (!commitLsn && res.data.length > 0) {
-      try {
-        const d = this.client.deserializeBSON<{ commit_lsn?: number | bigint }>(res.data);
-        if (d.commit_lsn !== undefined && Number(d.commit_lsn) > 0) {
-          commitLsn = Number(d.commit_lsn);
-        }
-      } catch {
-        // ignore non-BSON commit payload
-      }
-    }
-    return { Message: res.message, message: res.message, commitLsn };
+    const commitLsn = extractCommitLsnFromResponse(res.data);
+    return { message: res.message, commitLsn };
   }
 
   public async commit(opts?: OperationOptions): Promise<MutationResult> {
@@ -2031,21 +2080,11 @@ export class Tx {
     if (res.status !== STATUS_OK) {
       throw parseServerError(res.status, res.message, res.data);
     }
-    let commitLsn = extractCommitLsnFromResponse(res.message);
-    if (!commitLsn && res.data.length > 0) {
-      try {
-        const d = this.client.deserializeBSON<{ commit_lsn?: number | bigint }>(res.data);
-        if (d.commit_lsn !== undefined && Number(d.commit_lsn) > 0) {
-          commitLsn = Number(d.commit_lsn);
-        }
-      } catch {
-        // ignore non-BSON commit payload
-      }
-    }
+    const commitLsn = extractCommitLsnFromResponse(res.data);
     if (commitLsn && commitLsn > 0) {
       this.client.observeLsn(commitLsn);
     }
-    return { Message: res.message, message: res.message, commitLsn };
+    return { message: res.message, commitLsn };
   }
 }
 
@@ -2113,11 +2152,6 @@ export class LunaDBClient {
 
   /** Creates a client from a `LunaDBClientOptions` object or a `lunadb://` / `lunadbs://` connection URI. */
   constructor(optionsOrUri: LunaDBClientOptions | string) {
-    if (arguments.length > 1) {
-      throw new TypeError(
-        "The legacy 7-argument positional LunaDBClient constructor was removed in v2.1.0; pass a LunaDBClientOptions object or a 'lunadb://' URI string instead.",
-      );
-    }
     let opts: LunaDBClientOptions;
     if (typeof optionsOrUri === "string") {
       opts = parseLunaDBURI(optionsOrUri);
@@ -2755,17 +2789,7 @@ export class LunaDBClient {
     }
 
     if (res.status === STATUS_OK) {
-      let observedLsn = extractCommitLsnFromResponse(res.message);
-      if (!observedLsn && res.data && res.data.length >= 5) {
-        try {
-          const parsed = this.deserializeBSON<{ commit_lsn?: number | bigint }>(res.data);
-          if (parsed.commit_lsn !== undefined && Number(parsed.commit_lsn) > 0) {
-            observedLsn = Number(parsed.commit_lsn);
-          }
-        } catch {
-          // Non-BSON payload; ignore.
-        }
-      }
+      const observedLsn = extractCommitLsnFromResponse(res.data);
       if (observedLsn && observedLsn > 0) {
         this.observeLsn(observedLsn);
       }
@@ -2779,26 +2803,18 @@ export class LunaDBClient {
   // =========================================================================
 
   public async begin(opts?: BeginOptions): Promise<Tx> {
-    let frame: Buffer = FRAME_BEGIN;
-    if (
-      opts &&
-      (opts.readOnly !== undefined ||
-        opts.txTimeoutMs !== undefined ||
-        opts.maxWriteBytes !== undefined)
-    ) {
-      const txOptsDoc: Record<string, any> = {};
-      if (opts.readOnly) txOptsDoc.read_only = true;
-      if (opts.txTimeoutMs !== undefined && opts.txTimeoutMs > 0) {
-        txOptsDoc.timeout_ms = opts.txTimeoutMs;
-      }
-      if (opts.maxWriteBytes !== undefined && opts.maxWriteBytes > 0) {
-        txOptsDoc.max_write_bytes = opts.maxWriteBytes;
-      }
-      frame = buildFrame(
-        CMD_BEGIN_EX,
-        bytesArg(this.serializeBSON(txOptsDoc), "tx_options"),
-      );
+    const txOptsDoc: Record<string, any> = {};
+    if (opts?.readOnly) txOptsDoc.read_only = true;
+    if (opts?.txTimeoutMs !== undefined && opts.txTimeoutMs > 0) {
+      txOptsDoc.timeout_ms = opts.txTimeoutMs;
     }
+    if (opts?.maxWriteBytes !== undefined && opts.maxWriteBytes > 0) {
+      txOptsDoc.max_write_bytes = opts.maxWriteBytes;
+    }
+    const frame = buildFrame(
+      CMD_BEGIN_EX,
+      bytesArg(this.serializeBSON(txOptsDoc), "tx_options"),
+    );
 
     let { conn, reusedIdle } = await this.acquireWithState(opts);
 
@@ -2921,7 +2937,7 @@ export class LunaDBClient {
   ): Promise<MutationResult> {
     return this.execute(
       buildFrame(CMD_COLLECTION_CREATE, strArg(col, "collection")),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -2932,7 +2948,7 @@ export class LunaDBClient {
   ): Promise<MutationResult> {
     return this.execute(
       buildFrame(CMD_COLLECTION_DELETE, strArg(col, "collection")),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -2950,13 +2966,9 @@ export class LunaDBClient {
     field: string,
     opts?: OperationOptions,
   ): Promise<MutationResult> {
-    return this.execute(
-      buildFrame(
-        CMD_COLLECTION_INDEX_CREATE,
-        strArg(col, "collection"),
-        strArg(field, "field"),
-      ),
-      (r) => ({ Message: r.message, message: r.message }),
+    return this.collectionIndexCreateEx(
+      col,
+      { name: field, fields: [{ field, direction: "asc" }] },
       opts,
     );
   }
@@ -2972,7 +2984,7 @@ export class LunaDBClient {
         strArg(col, "collection"),
         strArg(field, "field"),
       ),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3007,7 +3019,20 @@ export class LunaDBClient {
       this.serializeBSON(value as any),
       "document",
     );
-    return this.execute(frame, (r) => this.deserializeBSON<T>(r.data), opts);
+    return this.execute(
+      frame,
+      (r) => {
+        const decoded = this.deserializeBSON<{
+          document?: T;
+          commit_lsn?: number | bigint;
+        }>(r.data);
+        if (decoded.document !== undefined) {
+          return decoded.document;
+        }
+        return decoded as unknown as T;
+      },
+      opts,
+    );
   }
 
   public async collectionItemSetMany<T extends Record<string, any> = any>(
@@ -3024,7 +3049,7 @@ export class LunaDBClient {
     );
     return this.execute(
       frame,
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3035,25 +3060,19 @@ export class LunaDBClient {
     patch: Partial<T> | AtomicUpdateOperators<T> | Record<string, any>,
     opts?: OperationOptions,
   ): Promise<MutationResult<T>> {
-    const frame = buildStr2BytesFrame(
-      CMD_COLLECTION_ITEM_UPDATE,
-      col,
-      "collection",
-      key,
-      "key",
-      this.serializeBSON(patch as any),
-      "patch",
-    );
-    return this.execute(
-      frame,
-      (r) => ({
-        Message: r.message,
-        message: r.message,
-        data: r.data.length > 0 ? this.deserializeBSON<T>(r.data) : undefined,
-        commitLsn: extractCommitLsnFromResponse(r.message),
-      }),
-      opts,
-    );
+    const upd = normalizePatchToMutateUpdate(patch as Record<string, any>);
+    const res = await this.collectionItemMutate<T>(col, key, upd, {
+      ...opts,
+      returnDocument: "after",
+    });
+    if (!res.matched) {
+      throw new LunaDBError(STATUS_NOT_FOUND, "NOT FOUND", { code: "ERR_NOT_FOUND" });
+    }
+    return {
+      message: res.message,
+      data: res.value ?? undefined,
+      commitLsn: res.commitLsn,
+    };
   }
 
   public async collectionItemMutate<T = any>(
@@ -3093,7 +3112,7 @@ export class LunaDBClient {
         const lsn =
           decoded.commit_lsn !== undefined && Number(decoded.commit_lsn) > 0
             ? Number(decoded.commit_lsn)
-            : extractCommitLsnFromResponse(r.message);
+            : undefined;
         return {
           matched: Boolean(decoded.matched),
           modified: Boolean(decoded.modified),
@@ -3133,7 +3152,7 @@ export class LunaDBClient {
             failedKeys = decoded.failed_keys;
           }
         }
-        return { Message: r.message, message: r.message, failedKeys };
+        return { message: r.message, failedKeys };
       },
       opts,
     );
@@ -3168,7 +3187,7 @@ export class LunaDBClient {
   ): Promise<MutationResult> {
     return this.execute(
       buildStr2Frame(CMD_COLLECTION_ITEM_DELETE, col, "collection", key, "key"),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3184,7 +3203,7 @@ export class LunaDBClient {
         strArg(col, "collection"),
         keysArg(keys),
       ),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3271,7 +3290,7 @@ export class LunaDBClient {
     );
     return this.execute(
       frame,
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3288,7 +3307,7 @@ export class LunaDBClient {
     );
     return this.execute(
       frame,
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3314,7 +3333,7 @@ export class LunaDBClient {
         authArg(targetUsername, "target username"),
         authArg(newPassword, "new password"),
       ),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3338,7 +3357,7 @@ export class LunaDBClient {
         authArg(password, "password"),
         bytesArg(this.serializeBSON(permissions ?? {}), "permissions"),
       ),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3355,7 +3374,7 @@ export class LunaDBClient {
         authArg(username, "username"),
         bytesArg(this.serializeBSON(permissions ?? {}), "permissions"),
       ),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3367,7 +3386,7 @@ export class LunaDBClient {
   ): Promise<MutationResult> {
     return this.execute(
       buildFrame(CMD_USER_DELETE, authArg(username, "username")),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3376,7 +3395,7 @@ export class LunaDBClient {
   public async backup(opts?: OperationOptions): Promise<MutationResult> {
     return this.execute(
       FRAME_BACKUP,
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3388,16 +3407,16 @@ export class LunaDBClient {
   ): Promise<MutationResult> {
     return this.execute(
       buildFrame(CMD_RESTORE, strArg(backupName, "backup name")),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
 
   // =========================================================================
-  // PROTOCOL V2 COMMANDS (INDEX EX, SCHEMA, ANALYZE, COMPACT, FAST-AUTH TOKEN)
+  // PROTOCOL V3 COMMANDS (INDEX EX, SCHEMA, ANALYZE, COMPACT, FAST-AUTH TOKEN)
   // =========================================================================
 
-  /** Creates an advanced v2 index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL). */
+  /** Creates an advanced index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL). */
   public async collectionIndexCreateEx(
     col: string,
     spec: IndexSpec,
@@ -3413,7 +3432,6 @@ export class LunaDBClient {
     return this.execute(
       frame,
       (r) => ({
-        Message: r.message,
         message: r.message,
         data: r.data.length > 0 ? this.deserializeBSON<IndexSpec>(r.data) : undefined,
       }),
@@ -3437,7 +3455,7 @@ export class LunaDBClient {
     );
     return this.execute(
       frame,
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }
@@ -3490,7 +3508,7 @@ export class LunaDBClient {
   ): Promise<MutationResult> {
     return this.execute(
       buildFrame(CMD_COMPACT, strArg(col, "collection")),
-      (r) => ({ Message: r.message, message: r.message }),
+      (r) => ({ message: r.message }),
       opts,
     );
   }

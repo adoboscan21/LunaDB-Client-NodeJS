@@ -69,7 +69,6 @@ export interface LunaDBChangeStream<T = any> extends AsyncIterable<ChangeEvent<T
 export declare const DEFAULT_PORT = 5876;
 export declare const MAX_AUTH_FIELD_LEN = 1024;
 export declare const MAX_TOKEN_FIELD_LEN = 4096;
-export declare const MAX_HELLO_PAYLOAD_LEN: number;
 export declare const MAX_BCRYPT_PASSWORD_BYTES = 72;
 export declare const MAX_STRING_LEN: number;
 export declare const MAX_BYTES_LEN: number;
@@ -121,9 +120,7 @@ export interface GetResult<T = any> {
     value: T | null;
 }
 export interface MutationResult<T = any> {
-    /** Server response message (kept in PascalCase for backwards compatibility). */
-    Message: string;
-    /** Lowercase alias of Message. */
+    /** Server response message. */
     message: string;
     /** Decoded BSON document returned by commands such as update or Tx set, when present. */
     data?: T;
@@ -374,7 +371,7 @@ export declare class Tx {
     collectionItemGet<T = any>(col: string, key: string, opts?: OperationOptions): Promise<GetResult<T>>;
     collectionItemSet<T = any>(col: string, value: T, key?: string, opts?: OperationOptions): Promise<MutationResult<T>>;
     collectionItemSetMany<T extends Record<string, any> = any>(col: string, items: T[], opts?: OperationOptions): Promise<MutationResult>;
-    collectionItemUpdate<T = any>(col: string, key: string, patch: Partial<T> | AtomicUpdateOperators<T> | Record<string, any>, opts?: OperationOptions): Promise<MutationResult>;
+    collectionItemUpdate<T = any>(col: string, key: string, patch: Partial<T> | AtomicUpdateOperators<T> | Record<string, any>, opts?: OperationOptions): Promise<MutationResult<T>>;
     collectionItemMutate<T = any>(col: string, key: string, update: AtomicUpdateOperators<T> | Partial<T> | Record<string, any>, opts?: MutateOptions): Promise<MutateResult<T>>;
     collectionItemUpdateMany<T = any>(col: string, items: Array<{
         _id: string;
@@ -382,6 +379,9 @@ export declare class Tx {
     }>, opts?: OperationOptions): Promise<MutationResult>;
     collectionItemDelete(col: string, key: string, opts?: OperationOptions): Promise<MutationResult>;
     collectionItemDeleteMany(col: string, keys: string[], opts?: OperationOptions): Promise<MutationResult>;
+    collectionQuery<T = any>(col: string, query: Query, opts?: OperationOptions): Promise<T>;
+    /** Executes a structured query inside the transaction (Read-Your-Own-Writes). */
+    collectionQueryPage<T = any>(col: string, query: Query, opts?: OperationOptions): Promise<QueryPageResult<T>>;
     collectionUpdateWhere<T = any>(col: string, query: Query, patch: Partial<T> | Record<string, any>, opts?: OperationOptions): Promise<MutationResult>;
     collectionDeleteWhere(col: string, query: Query, opts?: OperationOptions): Promise<MutationResult>;
     rollback(opts?: OperationOptions): Promise<MutationResult>;
@@ -497,7 +497,7 @@ export declare class LunaDBClient {
     backup(opts?: OperationOptions): Promise<MutationResult>;
     /** Restores the server from a backup filename inside backups/ (root only). */
     restore(backupName: string, opts?: OperationOptions): Promise<MutationResult>;
-    /** Creates an advanced v2 index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL). */
+    /** Creates an advanced index (UNIQUE, composite ASC/DESC, covering, multikey, partial, TTL). */
     collectionIndexCreateEx(col: string, spec: IndexSpec, opts?: OperationOptions): Promise<MutationResult<IndexSpec>>;
     /** Sets or clears (pass null) optional BSON schema validation on a collection. */
     collectionSchemaSet(col: string, schema: CollectionSchema | null, opts?: OperationOptions): Promise<MutationResult>;

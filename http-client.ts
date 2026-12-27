@@ -221,6 +221,25 @@ export interface HttpMutateResult<T = any> {
   value: T | null;
 }
 
+function normalizeHttpPatchToMutateUpdate(patch: Record<string, any>): Record<string, any> {
+  if (!patch || typeof patch !== "object") {
+    throw new TypeError("patch must be an object");
+  }
+  for (const k of Object.keys(patch)) {
+    if (k.startsWith("$")) {
+      return patch;
+    }
+  }
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (k === "_id" || k === "created_at" || k === "updated_at") {
+      continue;
+    }
+    clean[k] = v;
+  }
+  return { $set: clean };
+}
+
 export class LunaDBHttpError extends Error {
   public readonly httpStatus: number;
   public readonly code: string;
@@ -621,14 +640,15 @@ export class LunaDBHttpClient {
     patch: HttpAtomicUpdateOperators<T> | Record<string, any>,
     opts?: HttpOperationOptions,
   ): Promise<T> {
-    const res = await this.requestJson<{ value: T }>(
-      "/v1/rpc",
-      "POST",
-      { op: "update", collection, key, patch },
-      true,
-      opts,
-    );
-    return res.value;
+    const upd = normalizeHttpPatchToMutateUpdate(patch as Record<string, any>);
+    const res = await this.collectionItemMutate<T>(collection, key, upd, {
+      ...opts,
+      returnDocument: "after",
+    });
+    if (!res.matched) {
+      throw new LunaDBHttpError(404, "ERR_NOT_FOUND", "document not found", false);
+    }
+    return res.value as T;
   }
 
   public async collectionItemMutate<T = any>(
@@ -651,7 +671,6 @@ export class LunaDBHttpClient {
       key?: string;
       commit_lsn?: number;
       value?: T | null;
-      document?: T | null;
     }>(path, "PATCH", body, true, opts);
     return {
       matched: Boolean(res.matched),
@@ -660,7 +679,7 @@ export class LunaDBHttpClient {
       exists: Boolean(res.exists),
       key: typeof res.key === "string" ? res.key : key,
       commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
-      value: res.value ?? res.document ?? null,
+      value: res.value ?? null,
     };
   }
 
@@ -738,12 +757,8 @@ export class LunaDBHttpClient {
         typeof raw.collection === "string" && raw.collection.length > 0
           ? raw.collection
           : collection,
-      analyzedIndexes: Number(
-        raw.analyzedIndexes ?? raw.analyzed_indexes ?? 0,
-      ),
-      estimatedDocCount: Number(
-        raw.estimatedDocCount ?? raw.estimated_doc_count ?? 0,
-      ),
+      analyzedIndexes: Number(raw.analyzed_indexes ?? 0),
+      estimatedDocCount: Number(raw.estimated_doc_count ?? 0),
     };
   }
 

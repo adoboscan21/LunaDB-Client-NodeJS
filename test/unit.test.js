@@ -177,8 +177,8 @@ async function startMockTLSServer(certBundle, onCommand) {
                   "OK: LunaDB v3.0.0 ready",
                   Buffer.from(
                     BSON.serialize({
-                      protocol_version: 2,
-                      server_version: "3.0.0",
+                      protocol_version: 3,
+                      server_version: "3.2.0",
                       role: "primary",
                       cluster_id: "mock-cluster",
                       term: 1,
@@ -319,7 +319,8 @@ test("NODE-P0-02 & NODE-P0-06: Tx keeps transaction open on logical error for ex
 
   const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
     if (cmd === 18) return handleAuth(socket, reader);
-    if (cmd === 25) {
+    if (cmd === 32) {
+      await reader.readBytes();
       socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-node-1")));
       return true;
     }
@@ -335,11 +336,17 @@ test("NODE-P0-02 & NODE-P0-06: Tx keeps transaction open on logical error for ex
       }
       return true;
     }
-    if (cmd === 14) {
+    if (cmd === 38) {
       await reader.readString();
       await reader.readString();
       await reader.readBytes();
-      socket.write(encodeResp(STATUS_NOT_FOUND, "NOT FOUND: missing key"));
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(BSON.serialize({ matched: false, modified: false, upserted: false, exists: false })),
+        ),
+      );
       return true;
     }
     if (cmd === 27) {
@@ -393,7 +400,7 @@ test("NODE-P0-02 & NODE-P0-06: Tx keeps transaction open on logical error for ex
     );
 
     const rb = await tx.rollback();
-    assert.equal(rb.Message, "OK: rolled back");
+    assert.equal(rb.message, "OK: rolled back");
     assert.equal(rollbacks, 1);
 
     // 2. Transport drop during commit -> releases slot cleanly and wakes waiter!
@@ -422,11 +429,17 @@ test("NODE-P0-03: STATUS_NOT_FOUND throws LunaDBError on mutations/queries witho
       socket.write(encodeResp(STATUS_NOT_FOUND, "NOT FOUND: collection"));
       return true;
     }
-    if (cmd === 14) {
+    if (cmd === 38) {
       await reader.readString();
       await reader.readString();
       await reader.readBytes();
-      socket.write(encodeResp(STATUS_NOT_FOUND, "NOT FOUND: key"));
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(BSON.serialize({ matched: false, modified: false, upserted: false, exists: false })),
+        ),
+      );
       return true;
     }
     if (cmd === 9) {
@@ -479,7 +492,8 @@ test("NODE-P0-03: STATUS_NOT_FOUND throws LunaDBError on mutations/queries witho
 test("NODE-P1-01: Concurrent Promise.all on the same Tx executes strictly FIFO without crossing responses", async () => {
   const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
     if (cmd === 18) return handleAuth(socket, reader);
-    if (cmd === 25) {
+    if (cmd === 32) {
+      await reader.readBytes();
       socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-fifo")));
       return true;
     }
@@ -811,7 +825,8 @@ test("NODE-P1-05 & NODE-P1-06 & Session Invalidation: Timeouts, AbortSignal, inv
 test("Regression: Queued AbortSignal listener in pumpNext() does not leak after normal response", async () => {
   const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
     if (cmd === 18) return handleAuth(socket, reader);
-    if (cmd === 25) {
+    if (cmd === 32) {
+      await reader.readBytes();
       socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-sig")));
       return true;
     }
@@ -995,7 +1010,8 @@ test("Regression: Promise.all in Tx with Session invalidated rejects queued op2 
 
   const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
     if (cmd === 18) return handleAuth(socket, reader);
-    if (cmd === 25) {
+    if (cmd === 32) {
+      await reader.readBytes();
       socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-inval")));
       return true;
     }
@@ -1094,13 +1110,14 @@ test("Regression: LunaDBClient validation errors return rejected Promises instea
   }
 });
 
-test("Protocol v2: CmdHello negotiation, structured errors, runInTx MVCC retry, and legacy v1 fallback", async () => {
+test("Protocol v3: CmdHello negotiation, structured errors, and runInTx MVCC retry", async () => {
   const certBundle = generateSelfSignedCert();
   let commitAttempts = 0;
 
   const srv = await startMockTLSServer(certBundle, async (socket, reader, cmd) => {
     if (cmd === 18) return handleAuth(socket, reader);
-    if (cmd === 25) {
+    if (cmd === 32) {
+      await reader.readBytes();
       socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-1")));
       return true;
     }
@@ -1143,8 +1160,8 @@ test("Protocol v2: CmdHello negotiation, structured errors, runInTx MVCC retry, 
 
   try {
     await client.connect();
-    assert.equal(client.serverInfo?.protocol_version, 2);
-    assert.equal(client.serverInfo?.server_version, "3.0.0");
+    assert.equal(client.serverInfo?.protocol_version, 3);
+    assert.equal(client.serverInfo?.server_version, "3.2.0");
     assert.equal(client.serverInfo?.term, 1);
 
     const val = await client.runInTx(async () => "committed-on-3rd", {
@@ -1160,7 +1177,7 @@ test("Protocol v2: CmdHello negotiation, structured errors, runInTx MVCC retry, 
   }
 });
 
-test("Protocol v2.1: CmdHello is mandatory (server rejecting CmdHello fails fast without legacy v1 fallback)", async () => {
+test("Protocol v3: CmdHello is mandatory (server rejecting CmdHello fails fast)", async () => {
   const certBundle = generateSelfSignedCert();
   const handler = async (socket, reader, cmd) => {
     if (cmd === 28) {
@@ -1196,7 +1213,7 @@ test("Protocol v2.1: CmdHello is mandatory (server rejecting CmdHello fails fast
   }
 });
 
-test("v2.1 URI parser, credential redaction, fromURI, and retired 7-arg positional constructor rejection", () => {
+test("v3 URI parser, credential redaction, and fromURI", () => {
   const parsed = parseLunaDBURI(
     "lunadb://alice:S3cr3t%21Pass@ep-abc123.us-east-1.lunadb.cloud:15876/analytics?poolSize=16&maxIdleTime=45s&connectTimeout=4s&requestTimeout=15s&acquireTimeout=3s&servername=ep-abc123.lunadb.cloud&ca=/tmp/ca.pem&insecureSkipVerify=true&wakeRetryAttempts=4",
   );
@@ -1228,12 +1245,6 @@ test("v2.1 URI parser, credential redaction, fromURI, and retired 7-arg position
   const c2 = LunaDBClient.fromURI("lunadb://admin:pass@127.0.0.1:5876/dev", { poolSize: 4 });
   assert.equal(c2.database, "dev");
   c2.close();
-
-  // Retired 7-argument positional constructor must throw TypeError
-  assert.throws(
-    () => new LunaDBClient("127.0.0.1", 5876, "admin", "pass", null, false, 5),
-    TypeError,
-  );
 
   // Bad URIs must redact secrets
   for (const bad of [
@@ -1342,8 +1353,8 @@ test("v2.1 ERR_ENDPOINT_WAKING bounded retries (TCP & Edge HTTP) and 5 Open Core
           "OK",
           Buffer.from(
             BSON.serialize({
-              protocol_version: 2,
-              server_version: "2.1.0",
+              protocol_version: 3,
+              server_version: "3.2.0",
               role: "primary",
               cluster_id: "woke",
               term: 4,
@@ -1518,8 +1529,8 @@ test("Wave 3 (P1-11): dialFreshConnection keeps poolSize reservation across ERR_
             "OK",
             Buffer.from(
               BSON.serialize({
-                protocol_version: 2,
-                server_version: "2.1.0",
+                protocol_version: 3,
+                server_version: "3.2.0",
                 role: "primary",
                 cluster_id: "cls-cap",
                 term: 1,
@@ -1599,7 +1610,8 @@ test("Wave 3 (P1-11): begin() recovers from dead reused idle socket and HA error
       );
       return true;
     }
-    if (cmd === 25) {
+    if (cmd === 32) {
+      await reader.readBytes();
       if (dropFirstBegin) {
         dropFirstBegin = false;
         socket.destroy();
@@ -1725,7 +1737,8 @@ test("R2-03: Pipelined Tx operations abort sendQueue immediately with structured
 
     const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
       if (cmd === 18) return handleAuth(socket, reader);
-      if (cmd === 25) {
+      if (cmd === 32) {
+        await reader.readBytes();
         socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-pipe")));
         return true;
       }
@@ -1813,7 +1826,8 @@ test("Phase A: L4 collectionItemMutate, Tx.collectionItemMutate, HTTP PATCH coll
   let seenWire = null;
   const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
     if (cmd === 18) return handleAuth(socket, reader);
-    if (cmd === 25) {
+    if (cmd === 32) {
+      await reader.readBytes();
       socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-atomic-1")));
       return true;
     }
@@ -1821,7 +1835,7 @@ test("Phase A: L4 collectionItemMutate, Tx.collectionItemMutate, HTTP PATCH coll
       socket.write(
         encodeResp(
           STATUS_OK,
-          "OK: Committed [lsn=912]",
+          "OK: Committed",
           Buffer.from(BSON.serialize({ commit_lsn: Long.fromNumber(912) })),
         ),
       );
@@ -2227,8 +2241,8 @@ test("Phase C (v2.2): L4 & Edge HTTP/2 Full-Text BM25 + Vector HNSW index creati
           "HELLO_OK",
           Buffer.from(
             BSON.serialize({
-              protocol_version: 2,
-              server_version: "2.2.0",
+              protocol_version: 3,
+              server_version: "3.2.0",
               role: "primary",
               cluster_id: "c1",
               term: 1,
@@ -2374,8 +2388,9 @@ test("Defense in depth: failed Tx.rollback (ERR_RATE_LIMITED or socket drop) evi
       connStates.set(socket, st);
     }
     if (cmd === 18) return handleAuth(socket, reader);
-    if (cmd === 25) {
-      // CMD_BEGIN
+    if (cmd === 32) {
+      await reader.readBytes();
+      // CMD_BEGIN_EX
       if (st.inTx) {
         poisonedBegins++;
         socket.write(encodeResp(STATUS_ERROR, "ERROR: A transaction is already in progress."));
@@ -2455,5 +2470,106 @@ test("Defense in depth: failed Tx.rollback (ERR_RATE_LIMITED or socket drop) evi
   } finally {
     client.close();
     await srv.close();
+  }
+});
+
+test("Phase 0 v3: collectionItemSet unwraps document envelope + observes commit_lsn, and Tx.collectionQuery runs on pinned TX", async () => {
+  const certs = generateSelfSignedCert();
+  let sawTxQuery = false;
+  let lastQueryMinLsn = 0;
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 7) {
+      await reader.readString();
+      const key = await reader.readString();
+      await reader.readBytes();
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(
+            BSON.serialize({
+              document: { _id: key, name: "Ada" },
+              commit_lsn: Long.fromNumber(404),
+            }),
+          ),
+        ),
+      );
+      return true;
+    }
+    if (cmd === 32) {
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from("tx-q-v3")));
+      return true;
+    }
+    if (cmd === 12) {
+      const col = await reader.readString();
+      const q = BSON.deserialize(await reader.readBytes());
+      if (col === "users") {
+        sawTxQuery = true;
+      }
+      if (q.min_lsn !== undefined) {
+        lastQueryMinLsn = Number(q.min_lsn);
+      }
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(
+            BSON.serialize({
+              results: [{ _id: "u1", name: "Ada" }],
+              next_cursor: "c2",
+            }),
+          ),
+        ),
+      );
+      return true;
+    }
+    if (cmd === 26) {
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(BSON.serialize({ commit_lsn: Long.fromNumber(405) })),
+        ),
+      );
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 2,
+    readPreference: "secondaryPreferred",
+  });
+
+  try {
+    await client.connect();
+    const saved = await client.collectionItemSet("users", { name: "Ada" }, "u1");
+    assert.deepEqual(saved, { _id: "u1", name: "Ada" });
+    assert.equal(client.sessionLsn(), 404);
+
+    await client.collectionQuery("users", {});
+    assert.equal(lastQueryMinLsn, 404);
+
+    sawTxQuery = false;
+    const tx = await client.begin();
+    const page = await tx.collectionQueryPage("users", { limit: 10 });
+    assert.equal(sawTxQuery, true);
+    assert.equal(page.nextCursor, "c2");
+    assert.deepEqual(page.results, [{ _id: "u1", name: "Ada" }]);
+    const cr = await tx.commit();
+    assert.equal(cr.commitLsn, 405);
+    assert.equal(client.sessionLsn(), 405);
+  } finally {
+    client.close();
+    await srv.close();
+    certs.cleanup();
   }
 });

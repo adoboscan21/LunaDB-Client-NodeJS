@@ -23,6 +23,24 @@ export const ERR_NUMERIC_OVERFLOW = "ERR_NUMERIC_OVERFLOW";
 export const ERR_IMMUTABLE_FIELD = "ERR_IMMUTABLE_FIELD";
 export const ERR_RESUME_TOKEN_EXPIRED = "ERR_RESUME_TOKEN_EXPIRED";
 export const ERR_REPLICA_LAG_EXCEEDED = "ERR_REPLICA_LAG_EXCEEDED";
+function normalizeHttpPatchToMutateUpdate(patch) {
+    if (!patch || typeof patch !== "object") {
+        throw new TypeError("patch must be an object");
+    }
+    for (const k of Object.keys(patch)) {
+        if (k.startsWith("$")) {
+            return patch;
+        }
+    }
+    const clean = {};
+    for (const [k, v] of Object.entries(patch)) {
+        if (k === "_id" || k === "created_at" || k === "updated_at") {
+            continue;
+        }
+        clean[k] = v;
+    }
+    return { $set: clean };
+}
 export class LunaDBHttpError extends Error {
     httpStatus;
     code;
@@ -303,7 +321,14 @@ export class LunaDBHttpClient {
         return res.value;
     }
     async collectionItemUpdate(collection, key, patch, opts) {
-        const res = await this.requestJson("/v1/rpc", "POST", { op: "update", collection, key, patch }, true, opts);
+        const upd = normalizeHttpPatchToMutateUpdate(patch);
+        const res = await this.collectionItemMutate(collection, key, upd, {
+            ...opts,
+            returnDocument: "after",
+        });
+        if (!res.matched) {
+            throw new LunaDBHttpError(404, "ERR_NOT_FOUND", "document not found", false);
+        }
         return res.value;
     }
     async collectionItemMutate(collection, key, update, opts) {
@@ -324,7 +349,7 @@ export class LunaDBHttpClient {
             exists: Boolean(res.exists),
             key: typeof res.key === "string" ? res.key : key,
             commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
-            value: res.value ?? res.document ?? null,
+            value: res.value ?? null,
         };
     }
     async collectionItemDelete(collection, key, opts) {
@@ -354,8 +379,8 @@ export class LunaDBHttpClient {
             collection: typeof raw.collection === "string" && raw.collection.length > 0
                 ? raw.collection
                 : collection,
-            analyzedIndexes: Number(raw.analyzedIndexes ?? raw.analyzed_indexes ?? 0),
-            estimatedDocCount: Number(raw.estimatedDocCount ?? raw.estimated_doc_count ?? 0),
+            analyzedIndexes: Number(raw.analyzed_indexes ?? 0),
+            estimatedDocCount: Number(raw.estimated_doc_count ?? 0),
         };
     }
     /**
