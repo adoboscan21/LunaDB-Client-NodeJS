@@ -1369,6 +1369,9 @@ class LunaDBConnection {
               "atomic_ops",
               "change_streams",
               "hybrid_search",
+              "causal_reads",
+              "mget",
+              "rollups",
             ],
           };
           if (v2Opts?.database) {
@@ -3370,7 +3373,18 @@ export class LunaDBClient {
     req: RollupQueryRequest = {},
     opts?: OperationOptions,
   ): Promise<T[]> {
-    const qBytes = Buffer.from(BSON.serialize(req as any));
+    const effPref = opts?.readPreference ?? req.read_preference ?? this.defaultReadPreference;
+    const wireReq: RollupQueryRequest = { ...req };
+    if (effPref === "secondaryPreferred") {
+      wireReq.read_preference = "secondaryPreferred";
+      const effMin = opts?.minLsn ?? wireReq.min_lsn ?? this.lastSeenWriteLsn;
+      if (effMin > 0) {
+        wireReq.min_lsn = effMin;
+      }
+    } else if (opts?.minLsn && opts.minLsn > 0 && !wireReq.min_lsn) {
+      wireReq.min_lsn = opts.minLsn;
+    }
+    const qBytes = Buffer.from(BSON.serialize(wireReq as any));
     return this.execute(
       buildFrame(
         CMD_ROLLUP_QUERY,

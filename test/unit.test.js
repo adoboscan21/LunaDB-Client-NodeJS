@@ -174,7 +174,7 @@ async function startMockTLSServer(certBundle, onCommand) {
               socket.write(
                 encodeResp(
                   STATUS_OK,
-                  "OK: LunaDB v3.0.0 ready",
+                  "OK: LunaDB v3.2.0 ready",
                   Buffer.from(
                     BSON.serialize({
                       protocol_version: 3,
@@ -2842,6 +2842,10 @@ test("Phase 5B: Rollups L4 (opcodes 41-44) and pure-ESM HTTP REST CRUD/query wit
   assert.equal(hq[0].cnt, 9);
   assert.equal(calls[2].pref, "secondaryPreferred");
   assert.equal(calls[2].minLsn, "55");
+  // Top-level body.read_preference / body.min_lsn must also map to causal HTTP headers.
+  await edge.rollupQuery("sales", "rev_by_day", { read_preference: "secondaryPreferred", min_lsn: 88 });
+  assert.equal(calls[3].pref, "secondaryPreferred");
+  assert.equal(calls[3].minLsn, "88");
   await edge.rollupDelete("sales", "rev_by_day");
-  assert.equal(calls[3].method, "DELETE");
+  assert.equal(calls[4].method, "DELETE");
 });

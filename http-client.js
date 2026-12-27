@@ -204,11 +204,19 @@ export class LunaDBHttpClient {
                     (body?.op === "get" || body?.op === "mget" || body?.op === "query"));
             if (isReadReq) {
                 const qObj = body?.query;
+                const bodyPref = qObj?.read_preference === "secondaryPreferred" || body?.read_preference === "secondaryPreferred"
+                    ? "secondaryPreferred"
+                    : undefined;
+                const bodyMin = typeof qObj?.min_lsn === "number"
+                    ? qObj.min_lsn
+                    : typeof body?.min_lsn === "number"
+                        ? body.min_lsn
+                        : undefined;
                 const effPref = opts?.readPreference ??
-                    (qObj?.read_preference === "secondaryPreferred" ? "secondaryPreferred" : undefined) ??
+                    bodyPref ??
                     this.defaultReadPreference;
                 const effMin = opts?.minLsn ??
-                    (typeof qObj?.min_lsn === "number" ? qObj.min_lsn : undefined) ??
+                    bodyMin ??
                     (effPref === "secondaryPreferred" ? this.lastSeenWriteLsn : 0);
                 if (effPref === "secondaryPreferred") {
                     headers["X-LunaDB-Read-Preference"] = "secondaryPreferred";
