@@ -460,6 +460,11 @@ export interface LookupClause {
   localField: string;
   foreignField: string;
   as: string;
+  filter?: Record<string, any>;
+  projection?: string[];
+  order_by?: OrderByClause[];
+  limit?: number;
+  lookups?: LookupClause[];
 }
 
 export interface TextSearchClause {

@@ -150,6 +150,18 @@ export interface HttpIndexSpec {
   state?: string;
 }
 
+export interface HttpLookupClause {
+  from: string;
+  localField: string;
+  foreignField: string;
+  as: string;
+  filter?: Record<string, any>;
+  projection?: string[];
+  order_by?: Array<{ field: string; direction: "asc" | "desc" }>;
+  limit?: number;
+  lookups?: HttpLookupClause[];
+}
+
 export interface HttpQuery {
   filter?: Record<string, any>;
   search?: HttpTextSearchClause;
@@ -163,7 +175,7 @@ export interface HttpQuery {
   having?: Record<string, any>;
   distinct?: string;
   projection?: string[];
-  lookups?: Array<{ from: string; localField: string; foreignField: string; as: string }>;
+  lookups?: HttpLookupClause[];
   explain?: boolean;
   after_cursor?: string;
   max_time_ms?: number;

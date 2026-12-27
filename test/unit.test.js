@@ -2659,3 +2659,80 @@ test("Phase 1: L4 collectionItemGetMany, Tx.collectionItemGetMany, and HTTP/2 co
   assert.equal(eRes.documents.k1.v, 42);
   assert.deepEqual(eRes.missing, ["k2"]);
 });
+
+test("Phase 4: nested 2-level LookupClause with filter, projection, order_by, and limit over L4 and ./http", async () => {
+  const certs = generateSelfSignedCert();
+  let capturedL4Query = null;
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 12) {
+      await reader.readString();
+      const rawQuery = await reader.readBytes();
+      capturedL4Query = BSON.deserialize(rawQuery);
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ results: [{ _id: "u1" }] }))));
+      return true;
+    }
+    return false;
+  });
+
+  const nestedLookups = [
+    {
+      from: "orders",
+      localField: "_id",
+      foreignField: "user_id",
+      as: "orders",
+      filter: { field: "status", op: "=", value: "paid" },
+      projection: ["_id", "total"],
+      order_by: [{ field: "total", direction: "desc" }],
+      limit: 2,
+      lookups: [
+        {
+          from: "order_items",
+          localField: "_id",
+          foreignField: "order_id",
+          as: "items",
+          projection: ["sku"],
+        },
+      ],
+    },
+  ];
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+  });
+
+  try {
+    await client.connect();
+    await client.collectionQuery("users", { lookups: nestedLookups });
+    assert.equal(capturedL4Query.lookups[0].from, "orders");
+    assert.equal(capturedL4Query.lookups[0].limit, 2);
+    assert.deepEqual(capturedL4Query.lookups[0].projection, ["_id", "total"]);
+    assert.deepEqual(capturedL4Query.lookups[0].lookups[0].from, "order_items");
+  } finally {
+    client.close();
+    await srv.close();
+    certs.cleanup();
+  }
+
+  let capturedHttpBody = null;
+  const edge = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    token: "v2.fake.tok",
+    fetch: async (_url, init) => {
+      capturedHttpBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ ok: true, results: [{ _id: "u1" }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  await edge.collectionQuery("users", { lookups: nestedLookups });
+  assert.equal(capturedHttpBody.query.lookups[0].from, "orders");
+  assert.equal(capturedHttpBody.query.lookups[0].lookups[0].as, "items");
+});
