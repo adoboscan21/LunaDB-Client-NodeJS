@@ -162,6 +162,21 @@ export interface HttpLookupClause {
   lookups?: HttpLookupClause[];
 }
 
+export interface HttpPropertySchema {
+  type?: string;
+  min?: number;
+  max?: number;
+  enum?: any[];
+  dimensions?: number;
+}
+
+export interface HttpCollectionSchema {
+  mode?: "strict" | "warn";
+  required?: string[];
+  properties?: Record<string, HttpPropertySchema>;
+  additional_properties?: boolean;
+}
+
 export interface HttpRollupMetricSpec {
   alias: string;
   func: "count" | "sum" | "avg" | "min" | "max";
@@ -877,6 +892,33 @@ export class LunaDBHttpClient {
     opts?: HttpOperationOptions,
   ): Promise<void> {
     await this.requestJson("/v1/rpc", "POST", { op: "schema_set", collection, schema }, true, opts);
+  }
+
+  public async collectionSchemaGet(
+    collection: string,
+    opts?: HttpOperationOptions,
+  ): Promise<HttpCollectionSchema | null> {
+    try {
+      const res = await this.requestJson<{ schema?: HttpCollectionSchema | null }>(
+        "/v1/rpc",
+        "POST",
+        { op: "schema_get", collection },
+        false,
+        opts,
+      );
+      if (!res || res.schema == null) {
+        return null;
+      }
+      return res.schema;
+    } catch (err) {
+      if (
+        err instanceof LunaDBHttpError &&
+        (err.httpStatus === 404 || err.code === "ERR_NOT_FOUND")
+      ) {
+        return null;
+      }
+      throw err;
+    }
   }
 
   public async collectionAnalyze(

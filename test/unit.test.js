@@ -1232,6 +1232,14 @@ test("v3 URI parser, credential redaction, and fromURI", () => {
   assert.equal(parsed.rejectUnauthorized, false);
   assert.equal(parsed.wakeRetryAttempts, 4);
 
+  const rp1 = parseLunaDBURI("lunadb://alice:pass@ep-ro.lunadb.cloud:15876/default?readPreference=secondaryPreferred");
+  assert.equal(rp1.readPreference, "secondaryPreferred");
+  const rp2 = parseLunaDBURI("lunadb://alice:pass@ep-ro.lunadb.cloud:15876/default?read_preference=secondary_preferred");
+  assert.equal(rp2.readPreference, "secondaryPreferred");
+  const rp3 = parseLunaDBURI("lunadb://alice:pass@ep-rw.lunadb.cloud:15876/default?readPreference=primary");
+  assert.equal(rp3.readPreference, "primary");
+  assert.throws(() => parseLunaDBURI("lunadb://alice:pass@ep.lunadb.cloud:15876/default?readPreference=bogus"), TypeError);
+
   const ipv6Opts = parseLunaDBURI("lunadbs://[::1]/tenant_a?token=v2.tok.sig");
   assert.equal(ipv6Opts.host, "::1");
   assert.equal(ipv6Opts.port, DEFAULT_PORT);
@@ -2848,4 +2856,24 @@ test("Phase 5B: Rollups L4 (opcodes 41-44) and pure-ESM HTTP REST CRUD/query wit
   assert.equal(calls[3].minLsn, "88");
   await edge.rollupDelete("sales", "rev_by_day");
   assert.equal(calls[4].method, "DELETE");
+});
+
+test("Block B parity: HTTP client collectionSchemaGet returns schema or null on 404", async () => {
+  const schemaEdge = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    token: "v2.fake.tok",
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init.body || "{}"));
+      assert.equal(body.op, "schema_get");
+      if (body.collection === "missing") {
+        return new Response(JSON.stringify({ ok: false, code: "ERR_NOT_FOUND", error: "schema not found" }), { status: 404, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ ok: true, schema: { mode: "strict", required: ["email"], properties: { email: { type: "string" } } } }), { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  const got = await schemaEdge.collectionSchemaGet("users");
+  assert.equal(got.mode, "strict");
+  assert.deepEqual(got.required, ["email"]);
+  const missing = await schemaEdge.collectionSchemaGet("missing");
+  assert.equal(missing, null);
 });

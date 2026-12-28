@@ -147,6 +147,19 @@ export interface HttpLookupClause {
     limit?: number;
     lookups?: HttpLookupClause[];
 }
+export interface HttpPropertySchema {
+    type?: string;
+    min?: number;
+    max?: number;
+    enum?: any[];
+    dimensions?: number;
+}
+export interface HttpCollectionSchema {
+    mode?: "strict" | "warn";
+    required?: string[];
+    properties?: Record<string, HttpPropertySchema>;
+    additional_properties?: boolean;
+}
 export interface HttpRollupMetricSpec {
     alias: string;
     func: "count" | "sum" | "avg" | "min" | "max";
@@ -315,6 +328,7 @@ export declare class LunaDBHttpClient {
     collectionQueryPage<T = any>(collection: string, query: HttpQuery | Record<string, any>, opts?: HttpOperationOptions): Promise<HttpQueryPageResult<T>>;
     collectionIndexCreateEx(collection: string, indexSpec: HttpIndexSpec | Record<string, any>, opts?: HttpOperationOptions): Promise<HttpIndexSpec & Record<string, any>>;
     collectionSchemaSet(collection: string, schema: Record<string, any> | null, opts?: HttpOperationOptions): Promise<void>;
+    collectionSchemaGet(collection: string, opts?: HttpOperationOptions): Promise<HttpCollectionSchema | null>;
     collectionAnalyze(collection: string, opts?: HttpOperationOptions): Promise<HttpAnalyzeResult>;
     /**
      * Opens a real-time Edge HTTP/2 Change Stream (`/v1/watch` via SSE or NDJSON) using 100% pure

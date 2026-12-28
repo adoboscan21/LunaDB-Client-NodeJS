@@ -448,6 +448,20 @@ export function parseLunaDBURI(raw) {
                 opts.acquireTimeoutMs = ms;
                 break;
             }
+            case "readPreference":
+            case "read_preference": {
+                const norm = val.trim();
+                if (norm === "primary") {
+                    opts.readPreference = "primary";
+                }
+                else if (norm === "secondaryPreferred" || norm === "secondary_preferred") {
+                    opts.readPreference = "secondaryPreferred";
+                }
+                else {
+                    throw new TypeError(`Invalid ${key} '${norm}' (expected primary or secondaryPreferred)`);
+                }
+                break;
+            }
             case "database":
                 if (!opts.database)
                     opts.database = val;

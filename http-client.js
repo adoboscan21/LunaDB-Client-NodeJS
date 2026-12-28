@@ -416,6 +416,22 @@ export class LunaDBHttpClient {
     async collectionSchemaSet(collection, schema, opts) {
         await this.requestJson("/v1/rpc", "POST", { op: "schema_set", collection, schema }, true, opts);
     }
+    async collectionSchemaGet(collection, opts) {
+        try {
+            const res = await this.requestJson("/v1/rpc", "POST", { op: "schema_get", collection }, false, opts);
+            if (!res || res.schema == null) {
+                return null;
+            }
+            return res.schema;
+        }
+        catch (err) {
+            if (err instanceof LunaDBHttpError &&
+                (err.httpStatus === 404 || err.code === "ERR_NOT_FOUND")) {
+                return null;
+            }
+            throw err;
+        }
+    }
     async collectionAnalyze(collection, opts) {
         const raw = await this.requestJson("/v1/rpc", "POST", { op: "analyze", collection }, true, opts);
         return {
