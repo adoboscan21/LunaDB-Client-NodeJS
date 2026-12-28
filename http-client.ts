@@ -11,12 +11,17 @@ export const ERR_TIMEOUT = "ERR_TIMEOUT";
 export const ERR_RESOURCE_EXHAUSTED = "ERR_RESOURCE_EXHAUSTED";
 export const ERR_READ_ONLY_REPLICA = "ERR_READ_ONLY_REPLICA";
 export const ERR_DISK_FULL = "ERR_DISK_FULL";
+export const ERR_KEY_EXISTS = "ERR_KEY_EXISTS";
+export const ERR_READ_ONLY_TX = "ERR_READ_ONLY_TX";
+export const ERR_BAD_COMMAND = "ERR_BAD_COMMAND";
+export const ERR_NOT_FOUND = "ERR_NOT_FOUND";
 export const ERR_AUTH_INVALID = "ERR_AUTH_INVALID";
 export const ERR_QUOTA_EXCEEDED = "ERR_QUOTA_EXCEEDED";
 export const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export const ERR_SYNC_QUORUM_UNAVAILABLE = "ERR_SYNC_QUORUM_UNAVAILABLE";
 export const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
 export const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
 export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
@@ -90,6 +95,8 @@ export interface LunaDBHttpClientOptions {
   fetch?: typeof globalThis.fetch;
   /** Default causal read routing preference ("primary" default; "secondaryPreferred" enables causal replica reads). */
   readPreference?: HttpReadPreference;
+  /** Optional target endpoint ID sent via X-LunaDB-Endpoint header on all requests. */
+  endpoint?: string;
 }
 
 export interface HttpOperationOptions {
@@ -255,6 +262,17 @@ export interface HttpAnalyzeResult {
   estimatedDocCount: number;
 }
 
+export interface HttpMutationResult {
+  message: string;
+  failedKeys?: string[];
+  commitLsn?: number;
+}
+
+export interface HttpIndexListResult {
+  indexes: string[];
+  indexSpecs: Array<HttpIndexSpec & Record<string, any>>;
+}
+
 export interface HttpAtomicUpdateOperators<T = Record<string, any>> {
   $set?: Partial<T> & Record<string, any>;
   $unset?: Record<string, 1 | true | "">;
@@ -342,6 +360,10 @@ export class LunaDBHttpError extends Error {
     return this.code === ERR_FENCED_PRIMARY;
   }
 
+  public isSyncQuorumUnavailable(): boolean {
+    return this.code === ERR_SYNC_QUORUM_UNAVAILABLE;
+  }
+
   public isMVCCConflict(): boolean {
     return this.code === ERR_MVCC_CONFLICT;
   }
@@ -409,6 +431,7 @@ export class LunaDBHttpClient {
   private readonly defaultTimeoutMs: number;
   private readonly defaultMaxWakeRetries: number;
   private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly endpoint?: string;
   private bearerToken: string | null;
   private defaultReadPreference: HttpReadPreference;
   private lastSeenWriteLsn = 0;
@@ -426,6 +449,7 @@ export class LunaDBHttpClient {
     this.defaultMaxWakeRetries = Math.max(0, Math.floor(options.maxWakeRetries ?? 2));
     this.defaultReadPreference =
       options.readPreference === "secondaryPreferred" ? "secondaryPreferred" : "primary";
+    this.endpoint = options.endpoint?.trim() || undefined;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     if (typeof this.fetchImpl !== "function") {
       throw new Error("No standard fetch implementation available in this runtime");
@@ -492,6 +516,9 @@ export class LunaDBHttpClient {
       const headers: Record<string, string> = {
         Accept: "application/json",
       };
+      if (this.endpoint) {
+        headers["X-LunaDB-Endpoint"] = this.endpoint;
+      }
       if (serializedBody !== undefined) {
         headers["Content-Type"] = "application/json";
       }
@@ -509,9 +536,10 @@ export class LunaDBHttpClient {
           (body?.op === "get" || body?.op === "mget" || body?.op === "query"));
       if (isReadReq) {
         const qObj = body?.query as Record<string, any> | undefined;
-        const bodyPref =
-          qObj?.read_preference === "secondaryPreferred" || body?.read_preference === "secondaryPreferred"
-            ? "secondaryPreferred"
+        const rawPref = qObj?.read_preference ?? body?.read_preference;
+        const bodyPref: HttpReadPreference | undefined =
+          rawPref === "primary" || rawPref === "secondaryPreferred"
+            ? rawPref
             : undefined;
         const bodyMin =
           typeof qObj?.min_lsn === "number"
@@ -583,16 +611,51 @@ export class LunaDBHttpClient {
             this.observeLsn(parsedLsn);
           }
         }
-        const parsed = (await resp.json().catch(() => ({}))) as Record<string, any>;
+        const rawText = await resp.text();
+        let parsed: Record<string, any> = {};
+        if (resp.ok && resp.status !== 202) {
+          try {
+            const val = rawText.trim() ? JSON.parse(rawText) : {};
+            if (!val || typeof val !== "object" || Array.isArray(val)) {
+              throw new Error("Expected JSON object response");
+            }
+            parsed = val as Record<string, any>;
+          } catch (parseErr) {
+            throw new LunaDBHttpError(
+              502,
+              "ERR_UPSTREAM_DECODE",
+              `Failed to decode JSON response from upstream: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+              true,
+            );
+          }
+        } else if (rawText.trim()) {
+          try {
+            const val = JSON.parse(rawText);
+            if (val && typeof val === "object" && !Array.isArray(val)) {
+              parsed = val as Record<string, any>;
+            }
+          } catch {
+            parsed = {};
+          }
+        }
         if (typeof parsed.commit_lsn === "number" && parsed.commit_lsn > 0) {
           this.observeLsn(parsed.commit_lsn);
         }
-        if (!resp.ok || parsed.ok === false) {
+        if (!resp.ok || resp.status === 202 || parsed.ok === false) {
+          const is202 = resp.status === 202;
           const httpErr = new LunaDBHttpError(
             resp.status,
-            typeof parsed.code === "string" ? parsed.code : "ERR_HTTP",
-            typeof parsed.error === "string" ? parsed.error : resp.statusText,
-            Boolean(parsed.retryable),
+            typeof parsed.code === "string" && parsed.code
+              ? parsed.code
+              : is202
+                ? ERR_ENDPOINT_WAKING
+                : "ERR_HTTP",
+            typeof parsed.error === "string" && parsed.error
+              ? parsed.error
+              : is202
+                ? (resp.statusText || "Endpoint is waking up")
+                : resp.statusText,
+            is202 ? true : Boolean(parsed.retryable),
             parsed.details && typeof parsed.details === "object" ? parsed.details : undefined,
           );
           if (
@@ -611,7 +674,7 @@ export class LunaDBHttpClient {
             attempt--;
             continue;
           }
-          if (httpErr.code === ERR_ENDPOINT_WAKING && attempt < maxWakeRetries) {
+          if ((httpErr.code === ERR_ENDPOINT_WAKING || is202) && attempt < maxWakeRetries) {
             const remaining = deadlineMs > 0 ? deadlineMs - Date.now() : 2_000;
             if (remaining > 20) {
               await sleepWakeBackoff(attempt, remaining - 10, opts?.signal);
@@ -657,6 +720,13 @@ export class LunaDBHttpClient {
       username: res.username,
       expiresAt: res.expires_at,
     };
+  }
+
+  public async rpc<T = any>(
+    payload: Record<string, any>,
+    opts?: HttpOperationOptions,
+  ): Promise<T> {
+    return this.requestJson<T>("/v1/rpc", "POST", payload, true, opts);
   }
 
   public async health(
@@ -799,9 +869,41 @@ export class LunaDBHttpClient {
       returnDocument: "after",
     });
     if (!res.matched) {
-      throw new LunaDBHttpError(404, "ERR_NOT_FOUND", "document not found", false);
+      throw new LunaDBHttpError(404, ERR_NOT_FOUND, "document not found", false);
     }
     return res.value as T;
+  }
+
+  public async collectionItemSetMany<T extends Record<string, any> = any>(
+    collection: string,
+    docs: T[],
+    opts?: HttpOperationOptions,
+  ): Promise<HttpMutationResult> {
+    const res = await this.rpc<{ message?: string; commit_lsn?: number }>(
+      { op: "set_many", collection, docs },
+      opts,
+    );
+    return {
+      message: typeof res.message === "string" ? res.message : "",
+      commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+    };
+  }
+
+  public async collectionItemUpdateMany<T = any>(
+    collection: string,
+    items: Array<{ _id: string; patch: Partial<T> | Record<string, any> }>,
+    opts?: HttpOperationOptions,
+  ): Promise<HttpMutationResult> {
+    const res = await this.rpc<{
+      message?: string;
+      failed_keys?: string[];
+      commit_lsn?: number;
+    }>({ op: "update_many", collection, items }, opts);
+    return {
+      message: typeof res.message === "string" ? res.message : "",
+      failedKeys: Array.isArray(res.failed_keys) ? res.failed_keys : undefined,
+      commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+    };
   }
 
   public async collectionItemMutate<T = any>(
@@ -842,6 +944,52 @@ export class LunaDBHttpClient {
     opts?: HttpOperationOptions,
   ): Promise<void> {
     await this.requestJson("/v1/rpc", "POST", { op: "delete", collection, key }, true, opts);
+  }
+
+  public async collectionItemDeleteMany(
+    collection: string,
+    keys: string[],
+    opts?: HttpOperationOptions,
+  ): Promise<HttpMutationResult> {
+    const res = await this.rpc<{ message?: string; commit_lsn?: number }>(
+      { op: "delete_many", collection, keys },
+      opts,
+    );
+    return {
+      message: typeof res.message === "string" ? res.message : "",
+      commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+    };
+  }
+
+  public async collectionUpdateWhere<T = any>(
+    collection: string,
+    query: HttpQuery | Record<string, any>,
+    patch: Partial<T> | Record<string, any>,
+    opts?: HttpOperationOptions,
+  ): Promise<HttpMutationResult> {
+    const res = await this.rpc<{ message?: string; commit_lsn?: number }>(
+      { op: "update_where", collection, query, patch },
+      opts,
+    );
+    return {
+      message: typeof res.message === "string" ? res.message : "",
+      commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+    };
+  }
+
+  public async collectionDeleteWhere(
+    collection: string,
+    query: HttpQuery | Record<string, any>,
+    opts?: HttpOperationOptions,
+  ): Promise<HttpMutationResult> {
+    const res = await this.rpc<{ message?: string; commit_lsn?: number }>(
+      { op: "delete_where", collection, query },
+      opts,
+    );
+    return {
+      message: typeof res.message === "string" ? res.message : "",
+      commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+    };
   }
 
   public async collectionQuery<T = any>(
@@ -886,6 +1034,28 @@ export class LunaDBHttpClient {
     return res.index;
   }
 
+  public async collectionIndexList(
+    collection: string,
+    opts?: HttpOperationOptions,
+  ): Promise<HttpIndexListResult> {
+    const res = await this.rpc<{
+      indexes?: string[];
+      index_specs?: Array<HttpIndexSpec & Record<string, any>>;
+    }>({ op: "index_list", collection }, opts);
+    return {
+      indexes: Array.isArray(res.indexes) ? res.indexes : [],
+      indexSpecs: Array.isArray(res.index_specs) ? res.index_specs : [],
+    };
+  }
+
+  public async collectionIndexDelete(
+    collection: string,
+    field: string,
+    opts?: HttpOperationOptions,
+  ): Promise<void> {
+    await this.rpc({ op: "index_delete", collection, field }, opts);
+  }
+
   public async collectionSchemaSet(
     collection: string,
     schema: Record<string, any> | null,
@@ -903,7 +1073,7 @@ export class LunaDBHttpClient {
         "/v1/rpc",
         "POST",
         { op: "schema_get", collection },
-        false,
+        true,
         opts,
       );
       if (!res || res.schema == null) {
@@ -913,7 +1083,7 @@ export class LunaDBHttpClient {
     } catch (err) {
       if (
         err instanceof LunaDBHttpError &&
-        (err.httpStatus === 404 || err.code === "ERR_NOT_FOUND")
+        (err.httpStatus === 404 || err.code === ERR_NOT_FOUND)
       ) {
         return null;
       }
@@ -1033,6 +1203,9 @@ export class LunaDBHttpClient {
           Authorization: this.buildAuthHeader(),
           "Cache-Control": "no-cache",
         };
+        if (this.endpoint) {
+          headers["X-LunaDB-Endpoint"] = this.endpoint;
+        }
         if (resumeToken) {
           headers["Last-Event-ID"] = resumeToken;
         }
@@ -1088,6 +1261,20 @@ export class LunaDBHttpClient {
 
         const ac = new AbortController();
         activeAbort = ac;
+        const handshakeTimeoutMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
+        let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+        if (handshakeTimeoutMs > 0) {
+          handshakeTimer = setTimeout(() => {
+            ac.abort(
+              new LunaDBHttpError(
+                504,
+                ERR_TIMEOUT,
+                `Watch handshake timed out after ${handshakeTimeoutMs}ms`,
+                true,
+              ),
+            );
+          }, handshakeTimeoutMs);
+        }
 
         let resp: Response;
         try {
@@ -1100,9 +1287,14 @@ export class LunaDBHttpClient {
         } catch (err) {
           if (activeAbort === ac) activeAbort = null;
           throw err;
+        } finally {
+          if (handshakeTimer) {
+            clearTimeout(handshakeTimer);
+            handshakeTimer = null;
+          }
         }
 
-        if (resp.ok && resp.body) {
+        if (resp.ok && resp.status !== 202 && resp.body) {
           const hdrTok = resp.headers?.get?.("X-LunaDB-Resume-Token");
           if (hdrTok && hdrTok.trim().length > 0) {
             resumeToken = hdrTok.trim();
@@ -1128,15 +1320,17 @@ export class LunaDBHttpClient {
         ) {
           reauthed = true;
           if (this.bearerToken === usedToken) this.bearerToken = null;
-          await this.authenticate(undefined, { signal: opts?.signal });
+          await this.authenticate(undefined, { signal: opts?.signal, timeoutMs: opts?.timeoutMs });
+          wakeAttempt--;
           continue;
         }
 
+        const is202 = resp.status === 202;
         const httpErr = new LunaDBHttpError(
           resp.status,
-          parsed?.code || "ERR_HTTP",
-          parsed?.error || resp.statusText || `HTTP ${resp.status}`,
-          Boolean(parsed?.retryable),
+          parsed?.code || (is202 ? ERR_ENDPOINT_WAKING : "ERR_HTTP"),
+          parsed?.error || resp.statusText || (is202 ? "Endpoint is waking up" : `HTTP ${resp.status}`),
+          is202 ? true : Boolean(parsed?.retryable),
           parsed?.details,
         );
 
@@ -1259,9 +1453,16 @@ export class LunaDBHttpClient {
                   awaitCompleted = true;
                   return false;
                 }
+                const endCode = endMeta?.code || "ERR_WATCH_ENDED";
+                const endStatus =
+                  endCode === ERR_AUTH_INVALID
+                    ? 401
+                    : endCode === ERR_RESUME_TOKEN_EXPIRED
+                      ? 410
+                      : 503;
                 terminalEndErr = new LunaDBHttpError(
-                  503,
-                  endMeta?.code || "ERR_WATCH_ENDED",
+                  endStatus,
+                  endCode,
                   endMeta?.error || endMeta?.code || "Change stream ended",
                   Boolean(endMeta?.retryable),
                   endMeta?.details,
@@ -1301,9 +1502,16 @@ export class LunaDBHttpClient {
                     awaitCompleted = true;
                     return false;
                   }
+                  const endCode = obj.code || "ERR_WATCH_ENDED";
+                  const endStatus =
+                    endCode === ERR_AUTH_INVALID
+                      ? 401
+                      : endCode === ERR_RESUME_TOKEN_EXPIRED
+                        ? 410
+                        : 503;
                   terminalEndErr = new LunaDBHttpError(
-                    503,
-                    obj.code || "ERR_WATCH_ENDED",
+                    endStatus,
+                    endCode,
                     obj.error || obj.code || "Change stream ended",
                     Boolean(obj.retryable),
                     obj.details,
@@ -1432,7 +1640,14 @@ export class LunaDBHttpClient {
               await sleepBackoff(reconnectAttempt++);
               continue;
             }
-            safeClose();
+            safeError(
+              new LunaDBHttpError(
+                503,
+                "ERR_WATCH_DISCONNECTED",
+                "Watch stream disconnected unexpectedly",
+                true,
+              ),
+            );
             return;
           } catch (err: any) {
             if (closedByCaller && !opts?.signal?.aborted) {
@@ -1465,6 +1680,7 @@ export class LunaDBHttpClient {
         closedByCaller = true;
         cleanupExternalSignal();
         abortCurrent();
+        triggerStopWake();
       },
     });
 

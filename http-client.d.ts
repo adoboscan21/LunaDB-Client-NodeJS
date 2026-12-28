@@ -10,12 +10,17 @@ export declare const ERR_TIMEOUT = "ERR_TIMEOUT";
 export declare const ERR_RESOURCE_EXHAUSTED = "ERR_RESOURCE_EXHAUSTED";
 export declare const ERR_READ_ONLY_REPLICA = "ERR_READ_ONLY_REPLICA";
 export declare const ERR_DISK_FULL = "ERR_DISK_FULL";
+export declare const ERR_KEY_EXISTS = "ERR_KEY_EXISTS";
+export declare const ERR_READ_ONLY_TX = "ERR_READ_ONLY_TX";
+export declare const ERR_BAD_COMMAND = "ERR_BAD_COMMAND";
+export declare const ERR_NOT_FOUND = "ERR_NOT_FOUND";
 export declare const ERR_AUTH_INVALID = "ERR_AUTH_INVALID";
 export declare const ERR_QUOTA_EXCEEDED = "ERR_QUOTA_EXCEEDED";
 export declare const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export declare const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export declare const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export declare const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export declare const ERR_SYNC_QUORUM_UNAVAILABLE = "ERR_SYNC_QUORUM_UNAVAILABLE";
 export declare const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
 export declare const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
 export declare const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
@@ -77,6 +82,8 @@ export interface LunaDBHttpClientOptions {
     fetch?: typeof globalThis.fetch;
     /** Default causal read routing preference ("primary" default; "secondaryPreferred" enables causal replica reads). */
     readPreference?: HttpReadPreference;
+    /** Optional target endpoint ID sent via X-LunaDB-Endpoint header on all requests. */
+    endpoint?: string;
 }
 export interface HttpOperationOptions {
     timeoutMs?: number;
@@ -238,6 +245,15 @@ export interface HttpAnalyzeResult {
     analyzedIndexes: number;
     estimatedDocCount: number;
 }
+export interface HttpMutationResult {
+    message: string;
+    failedKeys?: string[];
+    commitLsn?: number;
+}
+export interface HttpIndexListResult {
+    indexes: string[];
+    indexSpecs: Array<HttpIndexSpec & Record<string, any>>;
+}
 export interface HttpAtomicUpdateOperators<T = Record<string, any>> {
     $set?: Partial<T> & Record<string, any>;
     $unset?: Record<string, 1 | true | "">;
@@ -278,6 +294,7 @@ export declare class LunaDBHttpError extends Error {
     isTenantSuspended(): boolean;
     isEndpointWaking(): boolean;
     isFencedPrimary(): boolean;
+    isSyncQuorumUnavailable(): boolean;
     isMVCCConflict(): boolean;
     isUniqueViolation(): boolean;
     isReplicaLagExceeded(): boolean;
@@ -290,6 +307,7 @@ export declare class LunaDBHttpClient {
     private readonly defaultTimeoutMs;
     private readonly defaultMaxWakeRetries;
     private readonly fetchImpl;
+    private readonly endpoint?;
     private bearerToken;
     private defaultReadPreference;
     private lastSeenWriteLsn;
@@ -304,6 +322,7 @@ export declare class LunaDBHttpClient {
     private requestJson;
     /** Exchanges username/password for a fast HMAC-SHA256 Bearer session token and stores it on this client. */
     authenticate(ttlSeconds?: number, opts?: HttpOperationOptions): Promise<HttpTokenResult>;
+    rpc<T = any>(payload: Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
     health(opts?: HttpOperationOptions): Promise<{
         status: string;
         version: string;
@@ -322,11 +341,21 @@ export declare class LunaDBHttpClient {
     rollupQuery<T = Record<string, any>>(collection: string, rollupName: string, req?: HttpRollupQueryRequest, opts?: HttpOperationOptions): Promise<T[]>;
     collectionItemSet<T = any>(collection: string, doc: T, key?: string, opts?: HttpOperationOptions): Promise<T>;
     collectionItemUpdate<T = any>(collection: string, key: string, patch: HttpAtomicUpdateOperators<T> | Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
+    collectionItemSetMany<T extends Record<string, any> = any>(collection: string, docs: T[], opts?: HttpOperationOptions): Promise<HttpMutationResult>;
+    collectionItemUpdateMany<T = any>(collection: string, items: Array<{
+        _id: string;
+        patch: Partial<T> | Record<string, any>;
+    }>, opts?: HttpOperationOptions): Promise<HttpMutationResult>;
     collectionItemMutate<T = any>(collection: string, key: string, update: HttpAtomicUpdateOperators<T> | Record<string, any>, opts?: HttpMutateOptions): Promise<HttpMutateResult<T>>;
     collectionItemDelete(collection: string, key: string, opts?: HttpOperationOptions): Promise<void>;
+    collectionItemDeleteMany(collection: string, keys: string[], opts?: HttpOperationOptions): Promise<HttpMutationResult>;
+    collectionUpdateWhere<T = any>(collection: string, query: HttpQuery | Record<string, any>, patch: Partial<T> | Record<string, any>, opts?: HttpOperationOptions): Promise<HttpMutationResult>;
+    collectionDeleteWhere(collection: string, query: HttpQuery | Record<string, any>, opts?: HttpOperationOptions): Promise<HttpMutationResult>;
     collectionQuery<T = any>(collection: string, query: HttpQuery | Record<string, any>, opts?: HttpOperationOptions): Promise<T>;
     collectionQueryPage<T = any>(collection: string, query: HttpQuery | Record<string, any>, opts?: HttpOperationOptions): Promise<HttpQueryPageResult<T>>;
     collectionIndexCreateEx(collection: string, indexSpec: HttpIndexSpec | Record<string, any>, opts?: HttpOperationOptions): Promise<HttpIndexSpec & Record<string, any>>;
+    collectionIndexList(collection: string, opts?: HttpOperationOptions): Promise<HttpIndexListResult>;
+    collectionIndexDelete(collection: string, field: string, opts?: HttpOperationOptions): Promise<void>;
     collectionSchemaSet(collection: string, schema: Record<string, any> | null, opts?: HttpOperationOptions): Promise<void>;
     collectionSchemaGet(collection: string, opts?: HttpOperationOptions): Promise<HttpCollectionSchema | null>;
     collectionAnalyze(collection: string, opts?: HttpOperationOptions): Promise<HttpAnalyzeResult>;

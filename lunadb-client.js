@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { Buffer } from "node:buffer";
 import { BSON, Binary, Double, Int32, Long, Timestamp, } from "bson";
 export { Binary, Double, Int32, Long, Timestamp };
-// --- Protocol Command Opcodes (1..39) matching LunaDB internal/protocol/protocol.go ---
+// --- Protocol Command Opcodes (1..44) matching LunaDB internal/protocol/protocol.go ---
 const CMD_COLLECTION_CREATE = 1;
 const CMD_COLLECTION_DELETE = 2;
 const CMD_COLLECTION_LIST = 3;
@@ -32,7 +32,7 @@ const CMD_RESTORE = 24;
 // opcode 25 reserved (removed legacy CMD_BEGIN)
 const CMD_COMMIT = 26;
 const CMD_ROLLBACK = 27;
-// --- Protocol v3 Canonical Opcodes (28..39) ---
+// --- Protocol v3 Canonical Opcodes (28..44) ---
 const CMD_HELLO = 28;
 const CMD_INDEX_CREATE_EX = 29;
 const CMD_COLLECTION_SCHEMA_SET = 30;
@@ -69,12 +69,15 @@ export const ERR_READ_ONLY_REPLICA = "ERR_READ_ONLY_REPLICA";
 export const ERR_DISK_FULL = "ERR_DISK_FULL";
 export const ERR_KEY_EXISTS = "ERR_KEY_EXISTS";
 export const ERR_READ_ONLY_TX = "ERR_READ_ONLY_TX";
+export const ERR_BAD_COMMAND = "ERR_BAD_COMMAND";
+export const ERR_NOT_FOUND = "ERR_NOT_FOUND";
 export const ERR_AUTH_INVALID = "ERR_AUTH_INVALID";
 export const ERR_QUOTA_EXCEEDED = "ERR_QUOTA_EXCEEDED";
 export const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export const ERR_SYNC_QUORUM_UNAVAILABLE = "ERR_SYNC_QUORUM_UNAVAILABLE";
 export const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
 export const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
 export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
@@ -186,6 +189,9 @@ export class LunaDBError extends Error {
     isFencedPrimary() {
         return this.code === ERR_FENCED_PRIMARY;
     }
+    isSyncQuorumUnavailable() {
+        return this.code === ERR_SYNC_QUORUM_UNAVAILABLE;
+    }
     isMVCCConflict() {
         return this.code === ERR_MVCC_CONFLICT;
     }
@@ -237,16 +243,28 @@ export class LunaDBProtocolError extends Error {
         this.name = "LunaDBProtocolError";
     }
 }
+function parseCommitLsnValue(val) {
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+        return val;
+    }
+    if (typeof val === "bigint" && val > 0n) {
+        return Number(val);
+    }
+    if (val &&
+        typeof val === "object" &&
+        typeof val.toNumber === "function") {
+        const n = val.toNumber();
+        if (Number.isFinite(n) && n > 0) {
+            return n;
+        }
+    }
+    return undefined;
+}
 function extractCommitLsnFromResponse(data) {
     if (data && data.length >= 5) {
         try {
             const parsed = BSON.deserialize(data, { promoteLongs: true });
-            if (typeof parsed.commit_lsn === "number" && parsed.commit_lsn > 0) {
-                return parsed.commit_lsn;
-            }
-            if (typeof parsed.commit_lsn === "bigint" && parsed.commit_lsn > 0n) {
-                return Number(parsed.commit_lsn);
-            }
+            return parseCommitLsnValue(parsed.commit_lsn);
         }
         catch {
             // ignore non-BSON payload
@@ -343,12 +361,9 @@ export function parseLunaDBURI(raw) {
     if (!lower.startsWith("lunadb://") && !lower.startsWith("lunadbs://")) {
         throw new TypeError(`Unsupported URI scheme in '${redactRawURI(trimmed)}' (expected lunadb:// or lunadbs:// with mandatory TLS 1.2+)`);
     }
-    // Normalize custom scheme to https:// for standard WHATWG URL parsing (including IPv6 literals).
-    const schemeSep = trimmed.indexOf("://");
-    const normalized = `https://${trimmed.slice(schemeSep + 3)}`;
     let parsed;
     try {
-        parsed = new URL(normalized);
+        parsed = new URL(trimmed);
     }
     catch {
         throw new TypeError(`Malformed LunaDB connection URI '${redactRawURI(trimmed)}'`);
@@ -1270,7 +1285,7 @@ export class Tx {
             returnDocument: "after",
         });
         if (!res.matched) {
-            throw new LunaDBError(STATUS_NOT_FOUND, "NOT FOUND", { code: "ERR_NOT_FOUND" });
+            throw new LunaDBError(STATUS_NOT_FOUND, "NOT FOUND", { code: ERR_NOT_FOUND });
         }
         return {
             message: res.message,
@@ -1438,7 +1453,9 @@ function isIdempotentReadCommand(cmd) {
         cmd === CMD_COLLECTION_ITEM_GET_MANY ||
         cmd === CMD_COLLECTION_ITEM_LIST ||
         cmd === CMD_COLLECTION_QUERY ||
-        cmd === CMD_COLLECTION_SCHEMA_GET);
+        cmd === CMD_COLLECTION_SCHEMA_GET ||
+        cmd === CMD_ROLLUP_LIST ||
+        cmd === CMD_ROLLUP_QUERY);
 }
 export class LunaDBClient {
     host;
@@ -1468,6 +1485,7 @@ export class LunaDBClient {
     lastSeenWriteLsn = 0;
     allConnections = new Set();
     inFlightDials = new Set();
+    activeWatchers = new Set();
     idlePool = [];
     inUse = new Set();
     waiters = [];
@@ -1565,7 +1583,7 @@ export class LunaDBClient {
             return null;
         return {
             ...this.negotiatedServerInfo,
-            capabilities: [...this.negotiatedServerInfo.capabilities],
+            capabilities: [...(this.negotiatedServerInfo.capabilities ?? [])],
         };
     }
     markUnauthenticated() {
@@ -1663,6 +1681,11 @@ export class LunaDBClient {
         while (this.waiters.length > 0) {
             const w = this.waiters.shift();
             this.settleWaiterReject(w, closeErr);
+        }
+        const watchers = Array.from(this.activeWatchers);
+        this.activeWatchers.clear();
+        for (const stopWatcher of watchers) {
+            stopWatcher();
         }
         const snapshot = [...Array.from(this.allConnections)];
         for (const resv of this.inFlightDials) {
@@ -2018,12 +2041,6 @@ export class LunaDBClient {
             !(allowNotFound && res.status === STATUS_NOT_FOUND)) {
             throw parseServerError(res.status, res.message, res.data);
         }
-        if (res.status === STATUS_OK) {
-            const observedLsn = extractCommitLsnFromResponse(res.data);
-            if (observedLsn && observedLsn > 0) {
-                this.observeLsn(observedLsn);
-            }
-        }
         return parser(res);
     }
     // =========================================================================
@@ -2159,7 +2176,18 @@ export class LunaDBClient {
         return this.execute(buildFrame(CMD_COLLECTION_INDEX_DELETE, strArg(col, "collection"), strArg(field, "field")), (r) => ({ message: r.message }), opts);
     }
     async collectionIndexList(col, opts) {
-        return this.execute(buildFrame(CMD_COLLECTION_INDEX_LIST, strArg(col, "collection")), (r) => (this.deserializeBSON(r.data).list ?? []), opts);
+        return this.execute(buildFrame(CMD_COLLECTION_INDEX_LIST, strArg(col, "collection")), (r) => {
+            const decoded = this.deserializeBSON(r.data);
+            const list = (decoded.list ?? []);
+            if (Array.isArray(decoded.specs)) {
+                Object.defineProperty(list, "specs", {
+                    value: decoded.specs,
+                    enumerable: false,
+                    configurable: true,
+                });
+            }
+            return list;
+        }, opts);
     }
     // =========================================================================
     // COLLECTION ITEM CRUD & QUERYING
@@ -2169,6 +2197,10 @@ export class LunaDBClient {
         return this.execute(frame, (r) => {
             const decoded = this.deserializeBSON(r.data);
             if (decoded.document !== undefined) {
+                const lsn = parseCommitLsnValue(decoded.commit_lsn);
+                if (lsn !== undefined) {
+                    this.observeLsn(lsn);
+                }
                 return decoded.document;
             }
             return decoded;
@@ -2176,7 +2208,13 @@ export class LunaDBClient {
     }
     async collectionItemSetMany(col, items, opts) {
         const frame = buildStrBytesFrame(CMD_COLLECTION_ITEM_SET_MANY, col, "collection", this.serializeBSON({ array: items }), "items");
-        return this.execute(frame, (r) => ({ message: r.message }), opts);
+        return this.execute(frame, (r) => {
+            const commitLsn = extractCommitLsnFromResponse(r.data);
+            if (commitLsn !== undefined) {
+                this.observeLsn(commitLsn);
+            }
+            return { message: r.message, commitLsn };
+        }, opts);
     }
     async collectionItemUpdate(col, key, patch, opts) {
         const upd = normalizePatchToMutateUpdate(patch);
@@ -2185,7 +2223,7 @@ export class LunaDBClient {
             returnDocument: "after",
         });
         if (!res.matched) {
-            throw new LunaDBError(STATUS_NOT_FOUND, "NOT FOUND", { code: "ERR_NOT_FOUND" });
+            throw new LunaDBError(STATUS_NOT_FOUND, "NOT FOUND", { code: ERR_NOT_FOUND });
         }
         return {
             message: res.message,
@@ -2206,9 +2244,10 @@ export class LunaDBClient {
             const decoded = r.data.length > 0
                 ? this.deserializeBSON(r.data)
                 : {};
-            const lsn = decoded.commit_lsn !== undefined && Number(decoded.commit_lsn) > 0
-                ? Number(decoded.commit_lsn)
-                : undefined;
+            const lsn = parseCommitLsnValue(decoded.commit_lsn);
+            if (lsn !== undefined) {
+                this.observeLsn(lsn);
+            }
             return {
                 matched: Boolean(decoded.matched),
                 modified: Boolean(decoded.modified),
@@ -2225,13 +2264,18 @@ export class LunaDBClient {
         const frame = buildStrBytesFrame(CMD_COLLECTION_ITEM_UPDATE_MANY, col, "collection", this.serializeBSON({ array: items }), "items");
         return this.execute(frame, (r) => {
             let failedKeys;
+            let commitLsn;
             if (r.data.length > 0) {
                 const decoded = this.deserializeBSON(r.data);
                 if (Array.isArray(decoded.failed_keys)) {
                     failedKeys = decoded.failed_keys;
                 }
+                commitLsn = parseCommitLsnValue(decoded.commit_lsn);
+                if (commitLsn !== undefined) {
+                    this.observeLsn(commitLsn);
+                }
             }
-            return { message: r.message, failedKeys };
+            return { message: r.message, failedKeys, commitLsn };
         }, opts);
     }
     async collectionItemGet(col, key, opts) {
@@ -2275,8 +2319,8 @@ export class LunaDBClient {
     }
     /** Creates a synchronous ACID incremental rollup (CMD_ROLLUP_CREATE = 41). */
     async rollupCreate(col, spec, opts) {
-        const specBytes = Buffer.from(BSON.serialize(spec));
-        return this.execute(buildFrame(CMD_ROLLUP_CREATE, strArg(col, "collection"), bytesArg(specBytes)), (r) => r.data.length > 0
+        const specBytes = this.serializeBSON(spec);
+        return this.execute(buildFrame(CMD_ROLLUP_CREATE, strArg(col, "collection"), bytesArg(specBytes, "rollup_spec")), (r) => r.data.length > 0
             ? this.deserializeBSON(r.data)
             : { name: spec.name, metrics: spec.metrics }, opts);
     }
@@ -2303,8 +2347,8 @@ export class LunaDBClient {
         else if (opts?.minLsn && opts.minLsn > 0 && !wireReq.min_lsn) {
             wireReq.min_lsn = opts.minLsn;
         }
-        const qBytes = Buffer.from(BSON.serialize(wireReq));
-        return this.execute(buildFrame(CMD_ROLLUP_QUERY, strArg(col, "collection"), strArg(rollupName, "rollup name"), bytesArg(qBytes)), (r) => {
+        const qBytes = this.serializeBSON(wireReq);
+        return this.execute(buildFrame(CMD_ROLLUP_QUERY, strArg(col, "collection"), strArg(rollupName, "rollup name"), bytesArg(qBytes, "rollup_query")), (r) => {
             if (r.data.length === 0)
                 return [];
             const env = this.deserializeBSON(r.data);
@@ -2312,10 +2356,22 @@ export class LunaDBClient {
         }, opts);
     }
     async collectionItemDelete(col, key, opts) {
-        return this.execute(buildStr2Frame(CMD_COLLECTION_ITEM_DELETE, col, "collection", key, "key"), (r) => ({ message: r.message }), opts);
+        return this.execute(buildStr2Frame(CMD_COLLECTION_ITEM_DELETE, col, "collection", key, "key"), (r) => {
+            const commitLsn = extractCommitLsnFromResponse(r.data);
+            if (commitLsn !== undefined) {
+                this.observeLsn(commitLsn);
+            }
+            return { message: r.message, commitLsn };
+        }, opts);
     }
     async collectionItemDeleteMany(col, keys, opts) {
-        return this.execute(buildFrame(CMD_COLLECTION_ITEM_DELETE_MANY, strArg(col, "collection"), keysArg(keys)), (r) => ({ message: r.message }), opts);
+        return this.execute(buildFrame(CMD_COLLECTION_ITEM_DELETE_MANY, strArg(col, "collection"), keysArg(keys)), (r) => {
+            const commitLsn = extractCommitLsnFromResponse(r.data);
+            if (commitLsn !== undefined) {
+                this.observeLsn(commitLsn);
+            }
+            return { message: r.message, commitLsn };
+        }, opts);
     }
     /** Streams all documents in a collection (root only). */
     async collectionItemList(col, opts) {
@@ -2354,11 +2410,23 @@ export class LunaDBClient {
     }
     async collectionUpdateWhere(col, query, patch, opts) {
         const frame = buildFrame(CMD_COLLECTION_UPDATE_WHERE, strArg(col, "collection"), bytesArg(this.serializeBSON(query), "query"), bytesArg(this.serializeBSON(patch), "patch"));
-        return this.execute(frame, (r) => ({ message: r.message }), opts);
+        return this.execute(frame, (r) => {
+            const commitLsn = extractCommitLsnFromResponse(r.data);
+            if (commitLsn !== undefined) {
+                this.observeLsn(commitLsn);
+            }
+            return { message: r.message, commitLsn };
+        }, opts);
     }
     async collectionDeleteWhere(col, query, opts) {
         const frame = buildFrame(CMD_COLLECTION_DELETE_WHERE, strArg(col, "collection"), bytesArg(this.serializeBSON(query), "query"));
-        return this.execute(frame, (r) => ({ message: r.message }), opts);
+        return this.execute(frame, (r) => {
+            const commitLsn = extractCommitLsnFromResponse(r.data);
+            if (commitLsn !== undefined) {
+                this.observeLsn(commitLsn);
+            }
+            return { message: r.message, commitLsn };
+        }, opts);
     }
     // =========================================================================
     // USER MANAGEMENT & ADMIN COMMANDS
@@ -2457,6 +2525,8 @@ export class LunaDBClient {
         let resumeToken = opts?.resumeAfter ?? null;
         let closedByCaller = false;
         let activeConn = null;
+        let inFlightConn = null;
+        const watchAbort = new AbortController();
         let readySettled = false;
         let resolveReady;
         let rejectReady;
@@ -2478,26 +2548,48 @@ export class LunaDBClient {
         readyPromise.catch(() => { });
         const autoReconnect = Boolean(opts?.autoReconnect);
         const maxReconnects = opts?.maxReconnectAttempts ?? (autoReconnect ? 5 : 0);
-        const stopActiveConn = () => {
+        const stopConns = () => {
+            const reason = watchAbort.signal.reason instanceof Error
+                ? watchAbort.signal.reason
+                : new LunaDBConnectionError(this.closed ? "Client closed" : "Change stream closed");
+            if (inFlightConn) {
+                const c = inFlightConn;
+                inFlightConn = null;
+                c.close(reason);
+            }
             if (activeConn) {
                 const c = activeConn;
                 activeConn = null;
-                c.close(new LunaDBConnectionError("Change stream closed"));
+                c.close(reason);
             }
         };
+        const onClientClose = () => {
+            const closeErr = new LunaDBConnectionError("Client closed");
+            watchAbort.abort(closeErr);
+            stopConns();
+        };
+        if (!this.closed) {
+            this.activeWatchers.add(onClientClose);
+        }
+        else {
+            watchAbort.abort(new LunaDBConnectionError("Client closed"));
+        }
         const abortHandler = () => {
             closedByCaller = true;
-            stopActiveConn();
+            watchAbort.abort(opts?.signal ? createAbortError(opts.signal) : new Error("Watch aborted"));
+            stopConns();
         };
         if (opts?.signal) {
             if (opts.signal.aborted) {
                 closedByCaller = true;
+                watchAbort.abort(createAbortError(opts.signal));
             }
             else {
                 opts.signal.addEventListener("abort", abortHandler, { once: true });
             }
         }
         const cleanupSignal = () => {
+            this.activeWatchers.delete(onClientClose);
             if (opts?.signal) {
                 opts.signal.removeEventListener("abort", abortHandler);
             }
@@ -2507,31 +2599,39 @@ export class LunaDBClient {
             const tlsOptions = this.buildTLSOptions();
             let lastErr;
             for (let attempt = 0; attempt <= this.wakeRetryAttempts; attempt++) {
-                if (this.closed || closedByCaller) {
+                if (this.closed || closedByCaller || watchAbort.signal.aborted) {
                     throw opts?.signal?.aborted
                         ? createAbortError(opts.signal)
-                        : new LunaDBConnectionError("Change stream closed");
+                        : new LunaDBConnectionError(this.closed ? "Client closed" : "Change stream closed");
                 }
                 const conn = new LunaDBConnection();
+                inFlightConn = conn;
                 let streamStarted = false;
                 try {
                     await conn.connect(tlsOptions, this.username, this.password, this.connectTimeoutMs, () => {
+                        if (inFlightConn === conn)
+                            inFlightConn = null;
+                        if (activeConn === conn)
+                            activeConn = null;
                         if (streamStarted) {
                             onClosed();
                         }
-                    }, opts, {
+                    }, { ...opts, signal: watchAbort.signal }, {
                         token: this.token || undefined,
                         database: this.targetDatabase || undefined,
                     });
                 }
                 catch (err) {
+                    if (inFlightConn === conn)
+                        inFlightConn = null;
                     lastErr = err;
                     if (err instanceof LunaDBError &&
                         err.code === ERR_ENDPOINT_WAKING &&
                         attempt < this.wakeRetryAttempts &&
                         !this.closed &&
-                        !closedByCaller) {
-                        await sleepWithSignal(100, attempt, opts?.signal);
+                        !closedByCaller &&
+                        !watchAbort.signal.aborted) {
+                        await sleepWithSignal(100, attempt, watchAbort.signal);
                         continue;
                     }
                     throw err instanceof Error
@@ -2560,6 +2660,14 @@ export class LunaDBClient {
                 const watchPayload = this.serializeBSON(wireOpts);
                 const watchFrame = buildFrame(CMD_WATCH, bytesArg(watchPayload, "watch_options"));
                 conn.armWatchUpgrade((ackData) => {
+                    if (closedByCaller || this.closed || watchAbort.signal.aborted) {
+                        if (inFlightConn === conn)
+                            inFlightConn = null;
+                        conn.close(new LunaDBConnectionError(this.closed ? "Client closed" : "Change stream closed"));
+                        return;
+                    }
+                    if (inFlightConn === conn)
+                        inFlightConn = null;
                     activeConn = conn;
                     streamStarted = true;
                     if (ackData.length > 0) {
@@ -2575,11 +2683,13 @@ export class LunaDBClient {
                 try {
                     res = await conn.sendFrame(watchFrame, {
                         timeoutMs: opts?.timeoutMs ?? this.defaultRequestTimeoutMs,
-                        signal: opts?.signal,
+                        signal: watchAbort.signal,
                     });
                 }
                 catch (err) {
                     streamStarted = false;
+                    if (inFlightConn === conn)
+                        inFlightConn = null;
                     if (activeConn === conn)
                         activeConn = null;
                     conn.close();
@@ -2587,11 +2697,25 @@ export class LunaDBClient {
                 }
                 if (res.status !== STATUS_OK) {
                     streamStarted = false;
+                    if (inFlightConn === conn)
+                        inFlightConn = null;
                     if (activeConn === conn)
                         activeConn = null;
                     const srvErr = parseServerError(res.status, res.message, res.data);
                     conn.close(srvErr);
                     throw srvErr;
+                }
+                if (closedByCaller || this.closed || watchAbort.signal.aborted) {
+                    streamStarted = false;
+                    if (inFlightConn === conn)
+                        inFlightConn = null;
+                    if (activeConn === conn)
+                        activeConn = null;
+                    const closeErr = opts?.signal?.aborted
+                        ? createAbortError(opts.signal)
+                        : new LunaDBConnectionError(this.closed ? "Client closed" : "Change stream closed");
+                    conn.close(closeErr);
+                    throw closeErr;
                 }
                 return;
             }
@@ -2609,7 +2733,7 @@ export class LunaDBClient {
                     settled = true;
                     resolveReady();
                     cleanupSignal();
-                    stopActiveConn();
+                    stopConns();
                     try {
                         controller.close();
                     }
@@ -2623,7 +2747,7 @@ export class LunaDBClient {
                     settled = true;
                     rejectReady(err);
                     cleanupSignal();
-                    stopActiveConn();
+                    stopConns();
                     try {
                         controller.error(err);
                     }
@@ -2636,8 +2760,11 @@ export class LunaDBClient {
                         if (opts?.signal?.aborted) {
                             finishError(createAbortError(opts.signal));
                         }
-                        else {
+                        else if (closedByCaller) {
                             finishClose();
+                        }
+                        else {
+                            finishError(new LunaDBConnectionError("Client closed"));
                         }
                         return;
                     }
@@ -2685,7 +2812,7 @@ export class LunaDBClient {
                                     retryable: Boolean(endDoc.retryable),
                                     details: endDoc.details,
                                 });
-                                stopActiveConn();
+                                stopConns();
                             }
                         }, () => {
                             if (settled || closedByCaller || awaitCompleted) {
@@ -2695,19 +2822,29 @@ export class LunaDBClient {
                             }
                             const canRetry = autoReconnect &&
                                 reconnectAttempt < maxReconnects &&
-                                (!terminalError || terminalError.retryable);
+                                (!terminalError || terminalError.retryable) &&
+                                !this.closed;
                             if (canRetry) {
                                 const attemptNum = reconnectAttempt++;
-                                sleepWithSignal(120, attemptNum, opts?.signal)
+                                sleepWithSignal(120, attemptNum, watchAbort.signal)
                                     .then(() => connectLoop())
-                                    .catch((e) => finishError(e));
+                                    .catch((e) => {
+                                    if (closedByCaller && !opts?.signal?.aborted) {
+                                        finishClose();
+                                    }
+                                    else {
+                                        finishError(e);
+                                    }
+                                });
                                 return;
                             }
                             if (terminalError) {
                                 finishError(terminalError);
                             }
                             else {
-                                finishClose();
+                                finishError(new LunaDBConnectionError(this.closed
+                                    ? "Client closed"
+                                    : "Change stream disconnected unexpectedly"));
                             }
                         });
                     }
@@ -2721,16 +2858,22 @@ export class LunaDBClient {
                             !(err instanceof LunaDBError &&
                                 err.code &&
                                 !err.retryable) &&
-                            !opts?.signal?.aborted;
+                            !opts?.signal?.aborted &&
+                            !this.closed;
                         if (isRetryable) {
                             const attemptNum = reconnectAttempt++;
                             try {
-                                await sleepWithSignal(120, attemptNum, opts?.signal);
+                                await sleepWithSignal(120, attemptNum, watchAbort.signal);
                                 await connectLoop();
                                 return;
                             }
                             catch (abErr) {
-                                finishError(abErr);
+                                if (closedByCaller && !opts?.signal?.aborted) {
+                                    finishClose();
+                                }
+                                else {
+                                    finishError(abErr);
+                                }
                                 return;
                             }
                         }
@@ -2742,7 +2885,8 @@ export class LunaDBClient {
             cancel: () => {
                 closedByCaller = true;
                 cleanupSignal();
-                stopActiveConn();
+                watchAbort.abort(new LunaDBConnectionError("Change stream closed"));
+                stopConns();
             },
         });
         return {
@@ -2754,7 +2898,8 @@ export class LunaDBClient {
             async close() {
                 closedByCaller = true;
                 cleanupSignal();
-                stopActiveConn();
+                watchAbort.abort(new LunaDBConnectionError("Change stream closed"));
+                stopConns();
                 try {
                     await stream.cancel();
                 }

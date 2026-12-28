@@ -18,12 +18,15 @@ export declare const ERR_READ_ONLY_REPLICA = "ERR_READ_ONLY_REPLICA";
 export declare const ERR_DISK_FULL = "ERR_DISK_FULL";
 export declare const ERR_KEY_EXISTS = "ERR_KEY_EXISTS";
 export declare const ERR_READ_ONLY_TX = "ERR_READ_ONLY_TX";
+export declare const ERR_BAD_COMMAND = "ERR_BAD_COMMAND";
+export declare const ERR_NOT_FOUND = "ERR_NOT_FOUND";
 export declare const ERR_AUTH_INVALID = "ERR_AUTH_INVALID";
 export declare const ERR_QUOTA_EXCEEDED = "ERR_QUOTA_EXCEEDED";
 export declare const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export declare const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export declare const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export declare const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export declare const ERR_SYNC_QUORUM_UNAVAILABLE = "ERR_SYNC_QUORUM_UNAVAILABLE";
 export declare const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
 export declare const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
 export declare const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
@@ -94,6 +97,7 @@ export declare class LunaDBError extends Error {
     isTenantSuspended(): boolean;
     isEndpointWaking(): boolean;
     isFencedPrimary(): boolean;
+    isSyncQuorumUnavailable(): boolean;
     isMVCCConflict(): boolean;
     isUniqueViolation(): boolean;
     isReplicaLagExceeded(): boolean;
@@ -458,6 +462,7 @@ export declare class LunaDBClient {
     private lastSeenWriteLsn;
     private readonly allConnections;
     private readonly inFlightDials;
+    private readonly activeWatchers;
     private readonly idlePool;
     private readonly inUse;
     private readonly waiters;
@@ -509,7 +514,9 @@ export declare class LunaDBClient {
     collectionList(opts?: OperationOptions): Promise<string[]>;
     collectionIndexCreate(col: string, field: string, opts?: OperationOptions): Promise<MutationResult>;
     collectionIndexDelete(col: string, field: string, opts?: OperationOptions): Promise<MutationResult>;
-    collectionIndexList(col: string, opts?: OperationOptions): Promise<string[]>;
+    collectionIndexList(col: string, opts?: OperationOptions): Promise<string[] & {
+        specs?: IndexSpec[];
+    }>;
     collectionItemSet<T = any>(col: string, value: T, key?: string, opts?: OperationOptions): Promise<T>;
     collectionItemSetMany<T extends Record<string, any> = any>(col: string, items: T[], opts?: OperationOptions): Promise<MutationResult>;
     collectionItemUpdate<T = any>(col: string, key: string, patch: Partial<T> | AtomicUpdateOperators<T> | Record<string, any>, opts?: OperationOptions): Promise<MutationResult<T>>;

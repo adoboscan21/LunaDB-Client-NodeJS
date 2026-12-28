@@ -21,11 +21,15 @@ import {
   STATUS_BAD_COMMAND,
   STATUS_UNAUTHORIZED,
   ERR_MVCC_CONFLICT,
+  ERR_TIMEOUT,
   ERR_QUOTA_EXCEEDED,
   ERR_RATE_LIMITED,
   ERR_TENANT_SUSPENDED,
   ERR_ENDPOINT_WAKING,
   ERR_FENCED_PRIMARY,
+  ERR_SYNC_QUORUM_UNAVAILABLE,
+  ERR_BAD_COMMAND,
+  ERR_NOT_FOUND,
   ERR_INVALID_UPDATE_OP,
   ERR_INVALID_UPDATE_PATH,
   ERR_TYPE_MISMATCH,
@@ -38,7 +42,15 @@ import {
   MAX_BYTES_LEN,
   MAX_DELETE_KEYS_COUNT,
 } from "../lunadb-client.js";
-import { LunaDBHttpClient, LunaDBHttpError } from "../http-client.js";
+import {
+  LunaDBHttpClient,
+  LunaDBHttpError,
+  ERR_SYNC_QUORUM_UNAVAILABLE as HTTP_ERR_SYNC_QUORUM_UNAVAILABLE,
+  ERR_BAD_COMMAND as HTTP_ERR_BAD_COMMAND,
+  ERR_NOT_FOUND as HTTP_ERR_NOT_FOUND,
+  ERR_KEY_EXISTS as HTTP_ERR_KEY_EXISTS,
+  ERR_READ_ONLY_TX as HTTP_ERR_READ_ONLY_TX,
+} from "../http-client.js";
 
 function generateSelfSignedCert() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lunadb-node-test-"));
@@ -2858,11 +2870,13 @@ test("Phase 5B: Rollups L4 (opcodes 41-44) and pure-ESM HTTP REST CRUD/query wit
   assert.equal(calls[4].method, "DELETE");
 });
 
-test("Block B parity: HTTP client collectionSchemaGet returns schema or null on 404", async () => {
+test("Block B parity: HTTP client collectionSchemaGet sends Authorization and returns schema or null on 404", async () => {
+  const seenAuth = [];
   const schemaEdge = new LunaDBHttpClient({
     baseUrl: "https://edge.lunadb.local:8443",
     token: "v2.fake.tok",
     fetch: async (_url, init) => {
+      seenAuth.push(init.headers?.Authorization);
       const body = JSON.parse(String(init.body || "{}"));
       assert.equal(body.op, "schema_get");
       if (body.collection === "missing") {
@@ -2876,4 +2890,573 @@ test("Block B parity: HTTP client collectionSchemaGet returns schema or null on 
   assert.deepEqual(got.required, ["email"]);
   const missing = await schemaEdge.collectionSchemaGet("missing");
   assert.equal(missing, null);
+  assert.deepEqual(seenAuth, ["Bearer v2.fake.tok", "Bearer v2.fake.tok"]);
+});
+
+test("Wave 2 (P1-61): parseLunaDBURI preserves explicit :443 port", () => {
+  const host443 = parseLunaDBURI("lunadb://alice:pass@ep-abc.lunadb.cloud:443/prod");
+  assert.equal(host443.host, "ep-abc.lunadb.cloud");
+  assert.equal(host443.port, 443);
+  assert.equal(host443.database, "prod");
+
+  const ipv6443 = parseLunaDBURI("lunadbs://[::1]:443/tenant?token=v2.tok");
+  assert.equal(ipv6443.host, "::1");
+  assert.equal(ipv6443.port, 443);
+  assert.equal(ipv6443.database, "tenant");
+});
+
+test("Wave 2 (P1-60): requestJson propagates mid-body abort, rejects malformed 200 JSON, and retries 202 Accepted", async () => {
+  // 1. Mid-body abort/error must propagate instead of silently resolving to {}
+  const midBodyErrClient = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    token: "v2.tok",
+    maxWakeRetries: 0,
+    fetch: async (_url, init) => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"ok":tr'));
+          const timer = setTimeout(() => {
+            const err = new Error("mid-body reset");
+            err.name = "AbortError";
+            controller.error(err);
+          }, 10);
+          init.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            controller.error(init.signal.reason || new Error("aborted"));
+          });
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  await assert.rejects(
+    () => midBodyErrClient.collectionList(),
+    (err) => err.message === "mid-body reset",
+  );
+
+  // 2. Malformed 200 OK JSON throws retryable 502 ERR_UPSTREAM_DECODE
+  const badJsonClient = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    token: "v2.tok",
+    maxWakeRetries: 0,
+    fetch: async () =>
+      new Response("<html>bad gateway</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      }),
+  });
+  await assert.rejects(
+    () => badJsonClient.collectionList(),
+    (err) =>
+      err instanceof LunaDBHttpError &&
+      err.httpStatus === 502 &&
+      err.code === "ERR_UPSTREAM_DECODE" &&
+      err.retryable === true,
+  );
+
+  // 3. 202 Accepted retries as ERR_ENDPOINT_WAKING instead of returning {}
+  let attempts = 0;
+  const wake202Client = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    token: "v2.tok",
+    maxWakeRetries: 2,
+    fetch: async () => {
+      attempts++;
+      if (attempts === 1) {
+        return new Response("", { status: 202, statusText: "Accepted" });
+      }
+      return new Response(JSON.stringify({ ok: true, collections: ["awake"] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const cols = await wake202Client.collectionList();
+  assert.deepEqual(cols, ["awake"]);
+  assert.equal(attempts, 2);
+
+  // Exhausted 202 throws ERR_ENDPOINT_WAKING
+  const wakeFailClient = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    token: "v2.tok",
+    maxWakeRetries: 0,
+    fetch: async () => new Response(JSON.stringify({ status: "waking" }), { status: 202 }),
+  });
+  await assert.rejects(
+    () => wakeFailClient.collectionList(),
+    (err) =>
+      err instanceof LunaDBHttpError &&
+      err.httpStatus === 202 &&
+      err.code === ERR_ENDPOINT_WAKING &&
+      err.retryable === true,
+  );
+});
+
+test("Wave 2 (P1-62 & P3-02): read docs with commit_lsn do not poison lastSeenWriteLsn; write MutationResult carries commitLsn", async () => {
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 9) {
+      await reader.readString();
+      await reader.readString();
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(BSON.serialize({ _id: "d1", commit_lsn: 999999999 })),
+        ),
+      );
+      return true;
+    }
+    if (cmd === 40) {
+      await reader.readString();
+      const cnt = (await reader.readExact(4)).readUInt32LE(0);
+      for (let i = 0; i < cnt; i++) await reader.readString();
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(
+            BSON.serialize({
+              results: [{ _id: "d1", doc: { _id: "d1", commit_lsn: 888888888 } }],
+              missing: [],
+            }),
+          ),
+        ),
+      );
+      return true;
+    }
+    if (cmd === 8) {
+      await reader.readString();
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ commit_lsn: Long.fromNumber(101) }))));
+      return true;
+    }
+    if (cmd === 15) {
+      await reader.readString();
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ failed_keys: ["miss"], commit_lsn: Long.fromNumber(102) }))));
+      return true;
+    }
+    if (cmd === 10) {
+      await reader.readString();
+      await reader.readString();
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ commit_lsn: Long.fromNumber(103) }))));
+      return true;
+    }
+    if (cmd === 13) {
+      await reader.readString();
+      const cnt = (await reader.readExact(4)).readUInt32LE(0);
+      for (let i = 0; i < cnt; i++) await reader.readString();
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ commit_lsn: Long.fromNumber(104) }))));
+      return true;
+    }
+    if (cmd === 16) {
+      await reader.readString();
+      await reader.readBytes();
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ commit_lsn: Long.fromNumber(105) }))));
+      return true;
+    }
+    if (cmd === 17) {
+      await reader.readString();
+      await reader.readBytes();
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ commit_lsn: Long.fromNumber(106) }))));
+      return true;
+    }
+    if (cmd === 6) {
+      await reader.readString();
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK",
+          Buffer.from(
+            BSON.serialize({
+              list: ["idx_email"],
+              specs: [{ name: "idx_email", fields: [{ field: "email", direction: "asc" }], unique: true }],
+            }),
+          ),
+        ),
+      );
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    poolSize: 1,
+  });
+
+  try {
+    await client.connect();
+    const got = await client.collectionItemGet("docs", "d1");
+    assert.equal(got.found, true);
+    assert.equal(got.value.commit_lsn, 999999999);
+    assert.equal(client.sessionLsn(), 0, "Read document commit_lsn must not poison sessionLsn");
+
+    const mg = await client.collectionItemGetMany("docs", ["d1"]);
+    assert.equal(mg.documents.d1.commit_lsn, 888888888);
+    assert.equal(client.sessionLsn(), 0);
+
+    const sm = await client.collectionItemSetMany("docs", [{ _id: "a" }]);
+    assert.equal(sm.commitLsn, 101);
+    assert.equal(client.sessionLsn(), 101);
+
+    const um = await client.collectionItemUpdateMany("docs", [{ _id: "a", patch: { x: 1 } }]);
+    assert.equal(um.commitLsn, 102);
+    assert.deepEqual(um.failedKeys, ["miss"]);
+    assert.equal(client.sessionLsn(), 102);
+
+    const del = await client.collectionItemDelete("docs", "a");
+    assert.equal(del.commitLsn, 103);
+    assert.equal(client.sessionLsn(), 103);
+
+    const dm = await client.collectionItemDeleteMany("docs", ["a"]);
+    assert.equal(dm.commitLsn, 104);
+    assert.equal(client.sessionLsn(), 104);
+
+    const uw = await client.collectionUpdateWhere("docs", {}, { x: 2 });
+    assert.equal(uw.commitLsn, 105);
+    assert.equal(client.sessionLsn(), 105);
+
+    const dw = await client.collectionDeleteWhere("docs", {});
+    assert.equal(dw.commitLsn, 106);
+    assert.equal(client.sessionLsn(), 106);
+
+    const idxs = await client.collectionIndexList("docs");
+    assert.deepEqual(idxs, ["idx_email"]);
+    assert.equal(idxs.specs?.length, 1);
+    assert.equal(idxs.specs?.[0].unique, true);
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("Wave 2 (P1-63 HTTP): watch handles 202 waking, timeoutMs handshake stall, bare EOF error, ndjson, end status mapping, and 401 re-auth without consuming wakeAttempt", async () => {
+  const enc = new TextEncoder();
+
+  // 1. 202 Accepted retries + 401 re-auth does not burn wakeAttempt + format: "ndjson"
+  let calls = 0;
+  let authCalls = 0;
+  const ndjsonClient = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    username: "u",
+    password: "p",
+    token: "v2.expired",
+    maxWakeRetries: 1,
+    fetch: async (url, init) => {
+      if (url.endsWith("/v1/auth/token")) {
+        authCalls++;
+        return new Response(
+          JSON.stringify({ ok: true, token: "v2.fresh", username: "u", expires_at: "2099-01-01T00:00:00Z" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      calls++;
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({ ok: false, code: "ERR_AUTH_INVALID", error: "expired" }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (calls === 2) {
+        assert.equal(init.headers.Authorization, "Bearer v2.fresh");
+        return new Response("", { status: 202, statusText: "Accepted" });
+      }
+      const body = new ReadableStream({
+        start(c) {
+          c.enqueue(enc.encode('{"type":"ready","resume_token":"rt-1"}\n'));
+          c.enqueue(enc.encode('{"id":"ev-1","operation_type":"insert","cluster_id":"c","term":1,"lsn":7,"timestamp":"2026-12-28T00:00:00Z","collection":"items","document_key":"i1"}\n'));
+          c.enqueue(enc.encode('{"type":"end","code":"WATCH_AWAIT_COMPLETED"}\n'));
+          c.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "Content-Type": "application/x-ndjson" },
+      });
+    },
+  });
+  const ndjsonEvents = [];
+  for await (const ev of ndjsonClient.watch({ format: "ndjson", collections: ["items"] })) {
+    ndjsonEvents.push(ev);
+  }
+  assert.equal(authCalls, 1);
+  assert.equal(calls, 3);
+  assert.equal(ndjsonEvents.length, 1);
+  assert.equal(ndjsonEvents[0].document_key, "i1");
+
+  // 2. Handshake timeoutMs aborts stalled watch openOnce()
+  const stallClient = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    token: "v2.tok",
+    maxWakeRetries: 0,
+    fetch: async (_url, init) =>
+      await new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+      }),
+  });
+  const t0 = Date.now();
+  await assert.rejects(
+    async () => {
+      for await (const _ of stallClient.watch({ timeoutMs: 60 })) {
+        // unreachable
+      }
+    },
+    (err) => err instanceof LunaDBHttpError && err.code === ERR_TIMEOUT && err.httpStatus === 504,
+  );
+  assert.ok(Date.now() - t0 < 500);
+
+  // 3. Unexpected bare EOF errors with ERR_WATCH_DISCONNECTED
+  const eofClient = new LunaDBHttpClient({
+    baseUrl: "https://edge.lunadb.local:8443",
+    token: "v2.tok",
+    fetch: async () =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(enc.encode('event: ready\ndata: {"resume_token":"r1"}\n\n'));
+            c.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _ of eofClient.watch({ format: "sse", autoReconnect: false })) {
+        // unreachable
+      }
+    },
+    (err) =>
+      err instanceof LunaDBHttpError &&
+      err.httpStatus === 503 &&
+      err.code === "ERR_WATCH_DISCONNECTED" &&
+      err.retryable === true,
+  );
+
+  // 4. end frame status mapping (ERR_AUTH_INVALID -> 401, ERR_RESUME_TOKEN_EXPIRED -> 410)
+  for (const [code, expectedStatus] of [
+    ["ERR_AUTH_INVALID", 401],
+    [ERR_RESUME_TOKEN_EXPIRED, 410],
+  ]) {
+    const statusClient = new LunaDBHttpClient({
+      baseUrl: "https://edge.lunadb.local:8443",
+      token: "v2.tok",
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(enc.encode(`event: end\ndata: {"code":"${code}","error":"ended","retryable":false}\n\n`));
+              c.close();
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        ),
+    });
+    await assert.rejects(
+      async () => {
+        for await (const _ of statusClient.watch({ format: "sse" })) {
+          // unreachable
+        }
+      },
+      (err) => err instanceof LunaDBHttpError && err.code === code && err.httpStatus === expectedStatus,
+    );
+  }
+});
+
+test("Wave 2 (P1-63 L4): watch early close(), client.close() teardown, and abrupt disconnect error", async () => {
+  let dropAfterAck = false;
+  let stallWatchAck = false;
+  let ackedSockets = 0;
+
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 39) {
+      await reader.readBytes();
+      if (stallWatchAck) {
+        await new Promise((r) => socket.once("close", r));
+        return false;
+      }
+      ackedSockets++;
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK: active",
+          Buffer.from(BSON.serialize({ resume_token: "rt-l4", term: 1, lsn: 1 })),
+        ),
+      );
+      if (dropAfterAck) {
+        setTimeout(() => socket.destroy(), 20);
+        return true;
+      }
+      await new Promise((r) => socket.once("close", r));
+      return false;
+    }
+    return false;
+  });
+
+  // 1. Early close() during stalled handshake terminates cleanly without hanging
+  stallWatchAck = true;
+  const c1 = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+  });
+  try {
+    const cs1 = c1.watch();
+    await new Promise((r) => setTimeout(r, 30));
+    await cs1.close();
+    const reader1 = cs1.stream.getReader();
+    const end1 = await reader1.read();
+    assert.equal(end1.done, true);
+    reader1.releaseLock();
+  } finally {
+    c1.close();
+  }
+
+  // 2. client.close() tears down open active watcher with LunaDBConnectionError
+  stallWatchAck = false;
+  dropAfterAck = false;
+  const c2 = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+  });
+  const cs2 = c2.watch();
+  await cs2.ready;
+  assert.ok(ackedSockets >= 1);
+  const readPromise2 = (async () => {
+    for await (const _ of cs2) {
+      // wait for close error
+    }
+  })();
+  c2.close();
+  await assert.rejects(
+    readPromise2,
+    (err) => err instanceof LunaDBConnectionError && err.message.includes("closed"),
+  );
+
+  // 3. Abrupt disconnect without autoReconnect errors stream with LunaDBConnectionError
+  dropAfterAck = true;
+  const c3 = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+  });
+  try {
+    await assert.rejects(
+      async () => {
+        for await (const _ of c3.watch({ autoReconnect: false })) {
+          // wait for abrupt EOF
+        }
+      },
+      (err) => err instanceof LunaDBConnectionError,
+    );
+  } finally {
+    c3.close();
+    await srv.close();
+  }
+});
+
+test("Wave 2 (P1-66 / P2 / P3): ERR_SYNC_QUORUM_UNAVAILABLE, read_preference primary override, X-LunaDB-Endpoint, and HTTP rpc wrappers", async () => {
+  // Error code exports & predicates
+  assert.equal(ERR_SYNC_QUORUM_UNAVAILABLE, "ERR_SYNC_QUORUM_UNAVAILABLE");
+  assert.equal(ERR_BAD_COMMAND, "ERR_BAD_COMMAND");
+  assert.equal(ERR_NOT_FOUND, "ERR_NOT_FOUND");
+  assert.equal(HTTP_ERR_SYNC_QUORUM_UNAVAILABLE, "ERR_SYNC_QUORUM_UNAVAILABLE");
+  assert.equal(HTTP_ERR_BAD_COMMAND, "ERR_BAD_COMMAND");
+  assert.equal(HTTP_ERR_NOT_FOUND, "ERR_NOT_FOUND");
+  assert.equal(HTTP_ERR_KEY_EXISTS, "ERR_KEY_EXISTS");
+  assert.equal(HTTP_ERR_READ_ONLY_TX, "ERR_READ_ONLY_TX");
+
+  const l4Err = new LunaDBError(STATUS_ERROR, "quorum unavailable", {
+    code: ERR_SYNC_QUORUM_UNAVAILABLE,
+    retryable: true,
+  });
+  assert.equal(l4Err.isSyncQuorumUnavailable(), true);
+  assert.equal(l4Err.isFencedPrimary(), false);
+
+  const httpErr = new LunaDBHttpError(503, HTTP_ERR_SYNC_QUORUM_UNAVAILABLE, "quorum unavailable", true);
+  assert.equal(httpErr.isSyncQuorumUnavailable(), true);
+  assert.equal(httpErr.isFencedPrimary(), false);
+
+  // Explicit read_preference: "primary" override + X-LunaDB-Endpoint + rpc wrappers
+  const seen = [];
+  const edge = new LunaDBHttpClient({
+    baseUrl: "https://gw.lunadb.local:8443",
+    token: "v2.tok",
+    endpoint: "ep-tenant-9",
+    readPreference: "secondaryPreferred",
+    fetch: async (url, init) => {
+      const body = init.body ? JSON.parse(String(init.body)) : {};
+      seen.push({ url: String(url), headers: { ...init.headers }, body });
+      if (body.op === "index_list") {
+        return new Response(
+          JSON.stringify({ ok: true, indexes: ["idx_a"], index_specs: [{ name: "idx_a", fields: [{ field: "a" }] }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (body.op === "update_many") {
+        return new Response(
+          JSON.stringify({ ok: true, message: "ok", failed_keys: ["k2"], commit_lsn: 77 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, results: [], message: "ok", commit_lsn: 78 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+
+  await edge.collectionQuery("items", { read_preference: "primary" });
+  assert.equal(seen[0].headers["X-LunaDB-Endpoint"], "ep-tenant-9");
+  assert.equal(seen[0].headers["X-LunaDB-Read-Preference"], undefined);
+
+  const idxRes = await edge.collectionIndexList("items");
+  assert.deepEqual(idxRes.indexes, ["idx_a"]);
+  assert.equal(idxRes.indexSpecs.length, 1);
+
+  await edge.collectionIndexDelete("items", "a");
+  assert.equal(seen[2].body.op, "index_delete");
+  assert.equal(seen[2].body.field, "a");
+
+  const sm = await edge.collectionItemSetMany("items", [{ _id: "1" }]);
+  assert.equal(seen[3].body.op, "set_many");
+  assert.equal(sm.commitLsn, 78);
+
+  const um = await edge.collectionItemUpdateMany("items", [{ _id: "1", patch: { x: 1 } }]);
+  assert.equal(seen[4].body.op, "update_many");
+  assert.deepEqual(um.failedKeys, ["k2"]);
+  assert.equal(um.commitLsn, 77);
+
+  const dm = await edge.collectionItemDeleteMany("items", ["1"]);
+  assert.equal(seen[5].body.op, "delete_many");
+  assert.equal(dm.commitLsn, 78);
+
+  const uw = await edge.collectionUpdateWhere("items", {}, { x: 2 });
+  assert.equal(seen[6].body.op, "update_where");
+  assert.equal(uw.commitLsn, 78);
+
+  const dw = await edge.collectionDeleteWhere("items", {});
+  assert.equal(seen[7].body.op, "delete_where");
+  assert.equal(dw.commitLsn, 78);
+
+  await edge.rpc({ op: "collection_list" });
+  assert.equal(seen[8].headers["X-LunaDB-Endpoint"], "ep-tenant-9");
 });

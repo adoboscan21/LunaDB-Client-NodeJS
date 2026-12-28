@@ -10,12 +10,17 @@ export const ERR_TIMEOUT = "ERR_TIMEOUT";
 export const ERR_RESOURCE_EXHAUSTED = "ERR_RESOURCE_EXHAUSTED";
 export const ERR_READ_ONLY_REPLICA = "ERR_READ_ONLY_REPLICA";
 export const ERR_DISK_FULL = "ERR_DISK_FULL";
+export const ERR_KEY_EXISTS = "ERR_KEY_EXISTS";
+export const ERR_READ_ONLY_TX = "ERR_READ_ONLY_TX";
+export const ERR_BAD_COMMAND = "ERR_BAD_COMMAND";
+export const ERR_NOT_FOUND = "ERR_NOT_FOUND";
 export const ERR_AUTH_INVALID = "ERR_AUTH_INVALID";
 export const ERR_QUOTA_EXCEEDED = "ERR_QUOTA_EXCEEDED";
 export const ERR_RATE_LIMITED = "ERR_RATE_LIMITED";
 export const ERR_TENANT_SUSPENDED = "ERR_TENANT_SUSPENDED";
 export const ERR_ENDPOINT_WAKING = "ERR_ENDPOINT_WAKING";
 export const ERR_FENCED_PRIMARY = "ERR_FENCED_PRIMARY";
+export const ERR_SYNC_QUORUM_UNAVAILABLE = "ERR_SYNC_QUORUM_UNAVAILABLE";
 export const ERR_INVALID_UPDATE_OP = "ERR_INVALID_UPDATE_OP";
 export const ERR_INVALID_UPDATE_PATH = "ERR_INVALID_UPDATE_PATH";
 export const ERR_TYPE_MISMATCH = "ERR_TYPE_MISMATCH";
@@ -68,6 +73,9 @@ export class LunaDBHttpError extends Error {
     }
     isFencedPrimary() {
         return this.code === ERR_FENCED_PRIMARY;
+    }
+    isSyncQuorumUnavailable() {
+        return this.code === ERR_SYNC_QUORUM_UNAVAILABLE;
     }
     isMVCCConflict() {
         return this.code === ERR_MVCC_CONFLICT;
@@ -125,6 +133,7 @@ export class LunaDBHttpClient {
     defaultTimeoutMs;
     defaultMaxWakeRetries;
     fetchImpl;
+    endpoint;
     bearerToken;
     defaultReadPreference;
     lastSeenWriteLsn = 0;
@@ -141,6 +150,7 @@ export class LunaDBHttpClient {
         this.defaultMaxWakeRetries = Math.max(0, Math.floor(options.maxWakeRetries ?? 2));
         this.defaultReadPreference =
             options.readPreference === "secondaryPreferred" ? "secondaryPreferred" : "primary";
+        this.endpoint = options.endpoint?.trim() || undefined;
         this.fetchImpl = options.fetch ?? globalThis.fetch;
         if (typeof this.fetchImpl !== "function") {
             throw new Error("No standard fetch implementation available in this runtime");
@@ -188,6 +198,9 @@ export class LunaDBHttpClient {
             const headers = {
                 Accept: "application/json",
             };
+            if (this.endpoint) {
+                headers["X-LunaDB-Endpoint"] = this.endpoint;
+            }
             if (serializedBody !== undefined) {
                 headers["Content-Type"] = "application/json";
             }
@@ -204,8 +217,9 @@ export class LunaDBHttpClient {
                     (body?.op === "get" || body?.op === "mget" || body?.op === "query"));
             if (isReadReq) {
                 const qObj = body?.query;
-                const bodyPref = qObj?.read_preference === "secondaryPreferred" || body?.read_preference === "secondaryPreferred"
-                    ? "secondaryPreferred"
+                const rawPref = qObj?.read_preference ?? body?.read_preference;
+                const bodyPref = rawPref === "primary" || rawPref === "secondaryPreferred"
+                    ? rawPref
                     : undefined;
                 const bodyMin = typeof qObj?.min_lsn === "number"
                     ? qObj.min_lsn
@@ -257,12 +271,45 @@ export class LunaDBHttpClient {
                         this.observeLsn(parsedLsn);
                     }
                 }
-                const parsed = (await resp.json().catch(() => ({})));
+                const rawText = await resp.text();
+                let parsed = {};
+                if (resp.ok && resp.status !== 202) {
+                    try {
+                        const val = rawText.trim() ? JSON.parse(rawText) : {};
+                        if (!val || typeof val !== "object" || Array.isArray(val)) {
+                            throw new Error("Expected JSON object response");
+                        }
+                        parsed = val;
+                    }
+                    catch (parseErr) {
+                        throw new LunaDBHttpError(502, "ERR_UPSTREAM_DECODE", `Failed to decode JSON response from upstream: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`, true);
+                    }
+                }
+                else if (rawText.trim()) {
+                    try {
+                        const val = JSON.parse(rawText);
+                        if (val && typeof val === "object" && !Array.isArray(val)) {
+                            parsed = val;
+                        }
+                    }
+                    catch {
+                        parsed = {};
+                    }
+                }
                 if (typeof parsed.commit_lsn === "number" && parsed.commit_lsn > 0) {
                     this.observeLsn(parsed.commit_lsn);
                 }
-                if (!resp.ok || parsed.ok === false) {
-                    const httpErr = new LunaDBHttpError(resp.status, typeof parsed.code === "string" ? parsed.code : "ERR_HTTP", typeof parsed.error === "string" ? parsed.error : resp.statusText, Boolean(parsed.retryable), parsed.details && typeof parsed.details === "object" ? parsed.details : undefined);
+                if (!resp.ok || resp.status === 202 || parsed.ok === false) {
+                    const is202 = resp.status === 202;
+                    const httpErr = new LunaDBHttpError(resp.status, typeof parsed.code === "string" && parsed.code
+                        ? parsed.code
+                        : is202
+                            ? ERR_ENDPOINT_WAKING
+                            : "ERR_HTTP", typeof parsed.error === "string" && parsed.error
+                        ? parsed.error
+                        : is202
+                            ? (resp.statusText || "Endpoint is waking up")
+                            : resp.statusText, is202 ? true : Boolean(parsed.retryable), parsed.details && typeof parsed.details === "object" ? parsed.details : undefined);
                     if (requireAuth &&
                         usedBearer &&
                         !reauthed &&
@@ -277,7 +324,7 @@ export class LunaDBHttpClient {
                         attempt--;
                         continue;
                     }
-                    if (httpErr.code === ERR_ENDPOINT_WAKING && attempt < maxWakeRetries) {
+                    if ((httpErr.code === ERR_ENDPOINT_WAKING || is202) && attempt < maxWakeRetries) {
                         const remaining = deadlineMs > 0 ? deadlineMs - Date.now() : 2_000;
                         if (remaining > 20) {
                             await sleepWakeBackoff(attempt, remaining - 10, opts?.signal);
@@ -310,6 +357,9 @@ export class LunaDBHttpClient {
             username: res.username,
             expiresAt: res.expires_at,
         };
+    }
+    async rpc(payload, opts) {
+        return this.requestJson("/v1/rpc", "POST", payload, true, opts);
     }
     async health(opts) {
         return this.requestJson("/v1/health", "GET", undefined, false, opts);
@@ -370,9 +420,24 @@ export class LunaDBHttpClient {
             returnDocument: "after",
         });
         if (!res.matched) {
-            throw new LunaDBHttpError(404, "ERR_NOT_FOUND", "document not found", false);
+            throw new LunaDBHttpError(404, ERR_NOT_FOUND, "document not found", false);
         }
         return res.value;
+    }
+    async collectionItemSetMany(collection, docs, opts) {
+        const res = await this.rpc({ op: "set_many", collection, docs }, opts);
+        return {
+            message: typeof res.message === "string" ? res.message : "",
+            commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+        };
+    }
+    async collectionItemUpdateMany(collection, items, opts) {
+        const res = await this.rpc({ op: "update_many", collection, items }, opts);
+        return {
+            message: typeof res.message === "string" ? res.message : "",
+            failedKeys: Array.isArray(res.failed_keys) ? res.failed_keys : undefined,
+            commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+        };
     }
     async collectionItemMutate(collection, key, update, opts) {
         const body = { update };
@@ -398,6 +463,27 @@ export class LunaDBHttpClient {
     async collectionItemDelete(collection, key, opts) {
         await this.requestJson("/v1/rpc", "POST", { op: "delete", collection, key }, true, opts);
     }
+    async collectionItemDeleteMany(collection, keys, opts) {
+        const res = await this.rpc({ op: "delete_many", collection, keys }, opts);
+        return {
+            message: typeof res.message === "string" ? res.message : "",
+            commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+        };
+    }
+    async collectionUpdateWhere(collection, query, patch, opts) {
+        const res = await this.rpc({ op: "update_where", collection, query, patch }, opts);
+        return {
+            message: typeof res.message === "string" ? res.message : "",
+            commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+        };
+    }
+    async collectionDeleteWhere(collection, query, opts) {
+        const res = await this.rpc({ op: "delete_where", collection, query }, opts);
+        return {
+            message: typeof res.message === "string" ? res.message : "",
+            commitLsn: typeof res.commit_lsn === "number" && res.commit_lsn > 0 ? res.commit_lsn : undefined,
+        };
+    }
     async collectionQuery(collection, query, opts) {
         const page = await this.collectionQueryPage(collection, query, opts);
         return page.results;
@@ -413,12 +499,22 @@ export class LunaDBHttpClient {
         const res = await this.requestJson("/v1/rpc", "POST", { op: "index_create_ex", collection, index_spec: indexSpec }, true, opts);
         return res.index;
     }
+    async collectionIndexList(collection, opts) {
+        const res = await this.rpc({ op: "index_list", collection }, opts);
+        return {
+            indexes: Array.isArray(res.indexes) ? res.indexes : [],
+            indexSpecs: Array.isArray(res.index_specs) ? res.index_specs : [],
+        };
+    }
+    async collectionIndexDelete(collection, field, opts) {
+        await this.rpc({ op: "index_delete", collection, field }, opts);
+    }
     async collectionSchemaSet(collection, schema, opts) {
         await this.requestJson("/v1/rpc", "POST", { op: "schema_set", collection, schema }, true, opts);
     }
     async collectionSchemaGet(collection, opts) {
         try {
-            const res = await this.requestJson("/v1/rpc", "POST", { op: "schema_get", collection }, false, opts);
+            const res = await this.requestJson("/v1/rpc", "POST", { op: "schema_get", collection }, true, opts);
             if (!res || res.schema == null) {
                 return null;
             }
@@ -426,7 +522,7 @@ export class LunaDBHttpClient {
         }
         catch (err) {
             if (err instanceof LunaDBHttpError &&
-                (err.httpStatus === 404 || err.code === "ERR_NOT_FOUND")) {
+                (err.httpStatus === 404 || err.code === ERR_NOT_FOUND)) {
                 return null;
             }
             throw err;
@@ -523,6 +619,9 @@ export class LunaDBHttpClient {
                     Authorization: this.buildAuthHeader(),
                     "Cache-Control": "no-cache",
                 };
+                if (this.endpoint) {
+                    headers["X-LunaDB-Endpoint"] = this.endpoint;
+                }
                 if (resumeToken) {
                     headers["Last-Event-ID"] = resumeToken;
                 }
@@ -583,6 +682,13 @@ export class LunaDBHttpClient {
                 }
                 const ac = new AbortController();
                 activeAbort = ac;
+                const handshakeTimeoutMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
+                let handshakeTimer = null;
+                if (handshakeTimeoutMs > 0) {
+                    handshakeTimer = setTimeout(() => {
+                        ac.abort(new LunaDBHttpError(504, ERR_TIMEOUT, `Watch handshake timed out after ${handshakeTimeoutMs}ms`, true));
+                    }, handshakeTimeoutMs);
+                }
                 let resp;
                 try {
                     resp = await this.fetchImpl(url, {
@@ -597,7 +703,13 @@ export class LunaDBHttpClient {
                         activeAbort = null;
                     throw err;
                 }
-                if (resp.ok && resp.body) {
+                finally {
+                    if (handshakeTimer) {
+                        clearTimeout(handshakeTimer);
+                        handshakeTimer = null;
+                    }
+                }
+                if (resp.ok && resp.status !== 202 && resp.body) {
                     const hdrTok = resp.headers?.get?.("X-LunaDB-Resume-Token");
                     if (hdrTok && hdrTok.trim().length > 0) {
                         resumeToken = hdrTok.trim();
@@ -622,10 +734,12 @@ export class LunaDBHttpClient {
                     reauthed = true;
                     if (this.bearerToken === usedToken)
                         this.bearerToken = null;
-                    await this.authenticate(undefined, { signal: opts?.signal });
+                    await this.authenticate(undefined, { signal: opts?.signal, timeoutMs: opts?.timeoutMs });
+                    wakeAttempt--;
                     continue;
                 }
-                const httpErr = new LunaDBHttpError(resp.status, parsed?.code || "ERR_HTTP", parsed?.error || resp.statusText || `HTTP ${resp.status}`, Boolean(parsed?.retryable), parsed?.details);
+                const is202 = resp.status === 202;
+                const httpErr = new LunaDBHttpError(resp.status, parsed?.code || (is202 ? ERR_ENDPOINT_WAKING : "ERR_HTTP"), parsed?.error || resp.statusText || (is202 ? "Endpoint is waking up" : `HTTP ${resp.status}`), is202 ? true : Boolean(parsed?.retryable), parsed?.details);
                 const isWaking = httpErr.code === ERR_ENDPOINT_WAKING ||
                     ((resp.status === 202 || resp.status === 503) && httpErr.retryable);
                 if (isWaking && wakeAttempt < maxWake) {
@@ -738,7 +852,13 @@ export class LunaDBHttpClient {
                                     awaitCompleted = true;
                                     return false;
                                 }
-                                terminalEndErr = new LunaDBHttpError(503, endMeta?.code || "ERR_WATCH_ENDED", endMeta?.error || endMeta?.code || "Change stream ended", Boolean(endMeta?.retryable), endMeta?.details);
+                                const endCode = endMeta?.code || "ERR_WATCH_ENDED";
+                                const endStatus = endCode === ERR_AUTH_INVALID
+                                    ? 401
+                                    : endCode === ERR_RESUME_TOKEN_EXPIRED
+                                        ? 410
+                                        : 503;
+                                terminalEndErr = new LunaDBHttpError(endStatus, endCode, endMeta?.error || endMeta?.code || "Change stream ended", Boolean(endMeta?.retryable), endMeta?.details);
                                 return false;
                             }
                             reconnectAttempt = 0;
@@ -771,7 +891,13 @@ export class LunaDBHttpClient {
                                         awaitCompleted = true;
                                         return false;
                                     }
-                                    terminalEndErr = new LunaDBHttpError(503, obj.code || "ERR_WATCH_ENDED", obj.error || obj.code || "Change stream ended", Boolean(obj.retryable), obj.details);
+                                    const endCode = obj.code || "ERR_WATCH_ENDED";
+                                    const endStatus = endCode === ERR_AUTH_INVALID
+                                        ? 401
+                                        : endCode === ERR_RESUME_TOKEN_EXPIRED
+                                            ? 410
+                                            : 503;
+                                    terminalEndErr = new LunaDBHttpError(endStatus, endCode, obj.error || obj.code || "Change stream ended", Boolean(obj.retryable), obj.details);
                                     return false;
                                 }
                             }
@@ -886,7 +1012,7 @@ export class LunaDBHttpClient {
                             await sleepBackoff(reconnectAttempt++);
                             continue;
                         }
-                        safeClose();
+                        safeError(new LunaDBHttpError(503, "ERR_WATCH_DISCONNECTED", "Watch stream disconnected unexpectedly", true));
                         return;
                     }
                     catch (err) {
@@ -918,6 +1044,7 @@ export class LunaDBHttpClient {
                 closedByCaller = true;
                 cleanupExternalSignal();
                 abortCurrent();
+                triggerStopWake();
             },
         });
         return {
