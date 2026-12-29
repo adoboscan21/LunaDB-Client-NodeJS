@@ -2344,8 +2344,13 @@ export class LunaDBClient {
                 wireReq.min_lsn = effMin;
             }
         }
-        else if (opts?.minLsn && opts.minLsn > 0 && !wireReq.min_lsn) {
-            wireReq.min_lsn = opts.minLsn;
+        else {
+            if (opts?.readPreference === "primary") {
+                wireReq.read_preference = "primary";
+            }
+            if (opts?.minLsn && opts.minLsn > 0 && !wireReq.min_lsn) {
+                wireReq.min_lsn = opts.minLsn;
+            }
         }
         const qBytes = this.serializeBSON(wireReq);
         return this.execute(buildFrame(CMD_ROLLUP_QUERY, strArg(col, "collection"), strArg(rollupName, "rollup name"), bytesArg(qBytes, "rollup_query")), (r) => {
@@ -2392,8 +2397,13 @@ export class LunaDBClient {
                 wireQuery.min_lsn = effMin;
             }
         }
-        else if (opts?.minLsn && opts.minLsn > 0 && !wireQuery.min_lsn) {
-            wireQuery.min_lsn = opts.minLsn;
+        else {
+            if (opts?.readPreference === "primary") {
+                wireQuery.read_preference = "primary";
+            }
+            if (opts?.minLsn && opts.minLsn > 0 && !wireQuery.min_lsn) {
+                wireQuery.min_lsn = opts.minLsn;
+            }
         }
         const frame = buildStrBytesFrame(CMD_COLLECTION_QUERY, col, "collection", this.serializeBSON(wireQuery), "query");
         return this.execute(frame, (r) => {
@@ -2524,6 +2534,7 @@ export class LunaDBClient {
     watch(opts) {
         let resumeToken = opts?.resumeAfter ?? null;
         let closedByCaller = false;
+        let abortedBySignal = false;
         let activeConn = null;
         let inFlightConn = null;
         const watchAbort = new AbortController();
@@ -2575,13 +2586,17 @@ export class LunaDBClient {
             watchAbort.abort(new LunaDBConnectionError("Client closed"));
         }
         const abortHandler = () => {
+            if (closedByCaller)
+                return;
             closedByCaller = true;
+            abortedBySignal = true;
             watchAbort.abort(opts?.signal ? createAbortError(opts.signal) : new Error("Watch aborted"));
             stopConns();
         };
         if (opts?.signal) {
             if (opts.signal.aborted) {
                 closedByCaller = true;
+                abortedBySignal = true;
                 watchAbort.abort(createAbortError(opts.signal));
             }
             else {
@@ -2757,8 +2772,10 @@ export class LunaDBClient {
                 };
                 const connectLoop = async () => {
                     if (closedByCaller || this.closed) {
-                        if (opts?.signal?.aborted) {
-                            finishError(createAbortError(opts.signal));
+                        if (abortedBySignal) {
+                            finishError(opts?.signal
+                                ? createAbortError(opts.signal)
+                                : watchAbort.signal.reason);
                         }
                         else if (closedByCaller) {
                             finishClose();
@@ -2815,9 +2832,19 @@ export class LunaDBClient {
                                 stopConns();
                             }
                         }, () => {
-                            if (settled || closedByCaller || awaitCompleted) {
+                            if (settled || awaitCompleted) {
                                 if (!settled)
                                     finishClose();
+                                return;
+                            }
+                            if (abortedBySignal) {
+                                finishError(opts?.signal
+                                    ? createAbortError(opts.signal)
+                                    : watchAbort.signal.reason);
+                                return;
+                            }
+                            if (closedByCaller) {
+                                finishClose();
                                 return;
                             }
                             const canRetry = autoReconnect &&
@@ -2829,7 +2856,7 @@ export class LunaDBClient {
                                 sleepWithSignal(120, attemptNum, watchAbort.signal)
                                     .then(() => connectLoop())
                                     .catch((e) => {
-                                    if (closedByCaller && !opts?.signal?.aborted) {
+                                    if (closedByCaller && !abortedBySignal) {
                                         finishClose();
                                     }
                                     else {
@@ -2849,7 +2876,13 @@ export class LunaDBClient {
                         });
                     }
                     catch (err) {
-                        if (closedByCaller && !opts?.signal?.aborted) {
+                        if (abortedBySignal) {
+                            finishError(opts?.signal
+                                ? createAbortError(opts.signal)
+                                : watchAbort.signal.reason);
+                            return;
+                        }
+                        if (closedByCaller) {
                             finishClose();
                             return;
                         }
@@ -2858,7 +2891,7 @@ export class LunaDBClient {
                             !(err instanceof LunaDBError &&
                                 err.code &&
                                 !err.retryable) &&
-                            !opts?.signal?.aborted &&
+                            !abortedBySignal &&
                             !this.closed;
                         if (isRetryable) {
                             const attemptNum = reconnectAttempt++;
@@ -2868,7 +2901,7 @@ export class LunaDBClient {
                                 return;
                             }
                             catch (abErr) {
-                                if (closedByCaller && !opts?.signal?.aborted) {
+                                if (closedByCaller && !abortedBySignal) {
                                     finishClose();
                                 }
                                 else {

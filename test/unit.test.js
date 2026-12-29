@@ -3460,3 +3460,142 @@ test("Wave 2 (P1-66 / P2 / P3): ERR_SYNC_QUORUM_UNAVAILABLE, read_preference pri
   await edge.rpc({ op: "collection_list" });
   assert.equal(seen[8].headers["X-LunaDB-Endpoint"], "ep-tenant-9");
 });
+
+test("Block 2.2 (L4 watch): mid-stream opts.signal abort rejects with abort error instead of resolving done", async () => {
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 39) {
+      await reader.readBytes();
+      socket.write(
+        encodeResp(
+          STATUS_OK,
+          "OK: active",
+          Buffer.from(BSON.serialize({ resume_token: "rt-abort", term: 1, lsn: 1 })),
+        ),
+      );
+      await new Promise((r) => socket.once("close", r));
+      return false;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+  });
+
+  try {
+    // 1. Default AbortController.abort() mid-stream rejects reader.read() with AbortError
+    const ac1 = new AbortController();
+    const cs1 = client.watch({ signal: ac1.signal });
+    await cs1.ready;
+    const reader1 = cs1.stream.getReader();
+    const readP1 = reader1.read();
+    ac1.abort();
+    await assert.rejects(
+      readP1,
+      (err) => err === ac1.signal.reason && err.name === "AbortError",
+    );
+    reader1.releaseLock();
+
+    // 2. Custom abort reason mid-stream rejects async iteration even when autoReconnect is true
+    const customErr = new Error("caller-cancelled-watch");
+    const ac2 = new AbortController();
+    const cs2 = client.watch({ signal: ac2.signal, autoReconnect: true, maxReconnectAttempts: 3 });
+    await cs2.ready;
+    const iterP2 = (async () => {
+      for await (const _ of cs2) {
+        // wait for abort
+      }
+    })();
+    ac2.abort(customErr);
+    await assert.rejects(iterP2, (err) => err === customErr);
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});
+
+test("Block 2.2 (readPreference): opts.readPreference 'primary' overrides body 'secondaryPreferred' without mutation (HTTP & L4)", async () => {
+  // 1. HTTP client: collectionQueryPage + rollupQuery
+  const seenHttp = [];
+  const edge = new LunaDBHttpClient({
+    baseUrl: "https://gw.lunadb.local:8443",
+    token: "v2.tok",
+    readPreference: "secondaryPreferred",
+    fetch: async (url, init) => {
+      seenHttp.push({
+        url: String(url),
+        headers: { ...init.headers },
+        body: init.body ? JSON.parse(String(init.body)) : {},
+      });
+      return new Response(
+        JSON.stringify({ ok: true, results: [] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+  });
+
+  const httpQueryObj = { filter: { status: "open" }, read_preference: "secondaryPreferred" };
+  await edge.collectionQueryPage("orders", httpQueryObj, { readPreference: "primary" });
+  assert.equal(seenHttp[0].headers["X-LunaDB-Read-Preference"], "primary");
+  assert.equal(seenHttp[0].body.query.read_preference, "primary");
+  assert.equal(httpQueryObj.read_preference, "secondaryPreferred", "caller query object must not be mutated");
+
+  const httpRollupReq = { having: { cnt: { $gte: 1 } }, read_preference: "secondaryPreferred" };
+  await edge.rollupQuery("sales", "rev_by_day", httpRollupReq, { readPreference: "primary" });
+  assert.equal(seenHttp[1].headers["X-LunaDB-Read-Preference"], "primary");
+  assert.equal(seenHttp[1].body.read_preference, "primary");
+  assert.equal(httpRollupReq.read_preference, "secondaryPreferred", "caller rollup request must not be mutated");
+
+  // 2. L4 client: collectionQueryPage + rollupQuery
+  const seenL4 = [];
+  const srv = await startMockTLSServer(certs, async (socket, reader, cmd) => {
+    if (cmd === 18) return handleAuth(socket, reader);
+    if (cmd === 12) {
+      const col = await reader.readString();
+      const qDoc = BSON.deserialize(await reader.readBytes());
+      seenL4.push({ cmd, col, doc: qDoc });
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ results: [] }))));
+      return true;
+    }
+    if (cmd === 44) {
+      const col = await reader.readString();
+      const name = await reader.readString();
+      const qDoc = BSON.deserialize(await reader.readBytes());
+      seenL4.push({ cmd, col, name, doc: qDoc });
+      socket.write(encodeResp(STATUS_OK, "OK", Buffer.from(BSON.serialize({ results: [] }))));
+      return true;
+    }
+    return false;
+  });
+
+  const client = new LunaDBClient({
+    host: srv.host,
+    port: srv.port,
+    username: "admin",
+    password: "adminpass",
+    ca: certs.cert,
+    readPreference: "secondaryPreferred",
+  });
+
+  try {
+    const l4QueryObj = { filter: { status: "open" }, read_preference: "secondaryPreferred" };
+    await client.collectionQueryPage("orders", l4QueryObj, { readPreference: "primary" });
+    assert.equal(seenL4[0].cmd, 12);
+    assert.equal(seenL4[0].doc.read_preference, "primary");
+    assert.equal(l4QueryObj.read_preference, "secondaryPreferred", "caller query object must not be mutated");
+
+    const l4RollupReq = { having: { cnt: { $gte: 1 } }, read_preference: "secondaryPreferred" };
+    await client.rollupQuery("sales", "rev_by_day", l4RollupReq, { readPreference: "primary" });
+    assert.equal(seenL4[1].cmd, 44);
+    assert.equal(seenL4[1].doc.read_preference, "primary");
+    assert.equal(l4RollupReq.read_preference, "secondaryPreferred", "caller rollup request must not be mutated");
+  } finally {
+    client.close();
+    await srv.close();
+  }
+});

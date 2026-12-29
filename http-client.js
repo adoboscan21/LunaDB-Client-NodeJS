@@ -189,7 +189,31 @@ export class LunaDBHttpClient {
         const totalBudgetMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
         const deadlineMs = totalBudgetMs > 0 ? Date.now() + totalBudgetMs : 0;
         const maxWakeRetries = Math.max(0, Math.floor(opts?.maxWakeRetries ?? this.defaultMaxWakeRetries));
-        const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
+        const isReadReq = path === "/v1/query" ||
+            (path.startsWith("/v1/collections/") &&
+                (path.endsWith("/mget") ||
+                    (path.includes("/rollups/") && path.endsWith("/query")))) ||
+            (path === "/v1/rpc" &&
+                (body?.op === "get" || body?.op === "mget" || body?.op === "query"));
+        let wireBody = body;
+        if (isReadReq && body !== undefined && opts?.readPreference === "primary") {
+            const nextBody = { ...body };
+            if (body.query && typeof body.query === "object" && !Array.isArray(body.query)) {
+                nextBody.query = {
+                    ...body.query,
+                    read_preference: "primary",
+                };
+                if ("read_preference" in body) {
+                    nextBody.read_preference = "primary";
+                }
+            }
+            else if ((path.includes("/rollups/") && path.endsWith("/query")) ||
+                "read_preference" in body) {
+                nextBody.read_preference = "primary";
+            }
+            wireBody = nextBody;
+        }
+        const serializedBody = wireBody !== undefined ? JSON.stringify(wireBody) : undefined;
         let reauthed = false;
         for (let attempt = 0; attempt <= maxWakeRetries; attempt++) {
             if (opts?.signal?.aborted) {
@@ -209,22 +233,16 @@ export class LunaDBHttpClient {
             if (requireAuth) {
                 headers["Authorization"] = this.buildAuthHeader();
             }
-            const isReadReq = path === "/v1/query" ||
-                (path.startsWith("/v1/collections/") &&
-                    (path.endsWith("/mget") ||
-                        (path.includes("/rollups/") && path.endsWith("/query")))) ||
-                (path === "/v1/rpc" &&
-                    (body?.op === "get" || body?.op === "mget" || body?.op === "query"));
             if (isReadReq) {
-                const qObj = body?.query;
-                const rawPref = qObj?.read_preference ?? body?.read_preference;
+                const qObj = wireBody?.query;
+                const rawPref = qObj?.read_preference ?? wireBody?.read_preference;
                 const bodyPref = rawPref === "primary" || rawPref === "secondaryPreferred"
                     ? rawPref
                     : undefined;
                 const bodyMin = typeof qObj?.min_lsn === "number"
                     ? qObj.min_lsn
-                    : typeof body?.min_lsn === "number"
-                        ? body.min_lsn
+                    : typeof wireBody?.min_lsn === "number"
+                        ? wireBody.min_lsn
                         : undefined;
                 const effPref = opts?.readPreference ??
                     bodyPref ??
@@ -234,6 +252,9 @@ export class LunaDBHttpClient {
                     (effPref === "secondaryPreferred" ? this.lastSeenWriteLsn : 0);
                 if (effPref === "secondaryPreferred") {
                     headers["X-LunaDB-Read-Preference"] = "secondaryPreferred";
+                }
+                else if (opts?.readPreference === "primary") {
+                    headers["X-LunaDB-Read-Preference"] = "primary";
                 }
                 if (effMin > 0) {
                     headers["X-LunaDB-Min-LSN"] = String(Math.floor(effMin));
