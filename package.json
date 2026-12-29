@@ -22,9 +22,18 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test:unit": "node --test ./test/unit.test.js",
+    "test:nodered": "node --test ./test/node-red.test.js",
     "test:integration": "node ./test/test.js",
     "test": "npm run test:unit && npm run test:integration",
-    "prepublishOnly": "npm run build && npm run test:unit"
+    "prepublishOnly": "npm run build && npm run test:unit && npm run test:nodered"
+  },
+  "node-red": {
+    "version": ">=4.0.0",
+    "nodes": {
+      "lunadb-config": "node-red/lunadb-config.js",
+      "lunadb-operation": "node-red/lunadb-operation.js",
+      "lunadb-watch": "node-red/lunadb-watch.js"
+    }
   },
   "repository": {
     "type": "git",
@@ -41,7 +50,8 @@
     "tls",
     "bson",
     "nosql",
-    "mvcc"
+    "mvcc",
+    "node-red"
   ],
   "author": "Adonay Boscán <adoboscan21@gmail.com>",
   "license": "Apache-2.0",
@@ -54,6 +64,7 @@
     "lunadb-client.d.ts",
     "http-client.js",
     "http-client.d.ts",
+    "node-red/**",
     "README.md",
     "LICENSE"
   ],

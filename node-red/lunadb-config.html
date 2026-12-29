@@ -1,0 +1,155 @@
+<script type="text/javascript">
+  RED.nodes.registerType("lunadb-config", {
+    category: "config",
+    defaults: {
+      name: { value: "" },
+      transport: { value: "l4", required: true },
+      host: { value: "localhost" },
+      port: { value: 5876, validate: RED.validators.number() },
+      database: { value: "default" },
+      baseUrl: { value: "" },
+      endpoint: { value: "" },
+      servername: { value: "" },
+      rejectUnauthorized: { value: true },
+      poolSize: { value: 10, validate: RED.validators.number() },
+      defaultTimeoutMs: { value: 15000, validate: RED.validators.number() },
+      defaultReadPreference: { value: "primary" },
+      bigIntMode: { value: "safe" }
+    },
+    credentials: {
+      uri: { type: "password" },
+      username: { type: "text" },
+      password: { type: "password" },
+      token: { type: "password" },
+      ca: { type: "password" }
+    },
+    label: function () {
+      if (this.name) return this.name;
+      if (this.transport === "http") {
+        return this.baseUrl ? "LunaDB HTTP (" + this.baseUrl + ")" : "LunaDB HTTP";
+      }
+      return this.host ? "LunaDB TLS (" + this.host + ":" + (this.port || 5876) + ")" : "LunaDB TLS";
+    },
+    oneditprepare: function () {
+      function toggleTransportFields() {
+        const mode = $("#node-config-input-transport").val();
+        if (mode === "http") {
+          $(".lunadb-l4-only").hide();
+          $(".lunadb-http-only").show();
+        } else {
+          $(".lunadb-http-only").hide();
+          $(".lunadb-l4-only").show();
+        }
+      }
+      $("#node-config-input-transport").on("change", toggleTransportFields);
+      toggleTransportFields();
+    }
+  });
+</script>
+
+<script type="text/html" data-template-name="lunadb-config">
+  <div class="form-row">
+    <label for="node-config-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-config-input-name" placeholder="Production LunaDB">
+  </div>
+  <div class="form-row">
+    <label for="node-config-input-transport"><i class="fa fa-exchange"></i> Transport</label>
+    <select id="node-config-input-transport">
+      <option value="l4">Persistent TLS (L4)</option>
+      <option value="http">Serverless / Edge HTTPS (./http)</option>
+    </select>
+  </div>
+
+  <div class="form-row lunadb-l4-only">
+    <label for="node-config-input-uri"><i class="fa fa-link"></i> Connection URI</label>
+    <input type="password" id="node-config-input-uri" placeholder="lunadb://user:pass@host:15876/default (optional)">
+  </div>
+  <div class="form-row lunadb-l4-only">
+    <label for="node-config-input-host"><i class="fa fa-server"></i> Host</label>
+    <input type="text" id="node-config-input-host" placeholder="ep-xxx.lunadb.cloud">
+  </div>
+  <div class="form-row lunadb-l4-only">
+    <label for="node-config-input-port"><i class="fa fa-plug"></i> Port</label>
+    <input type="number" id="node-config-input-port" placeholder="5876" min="1" max="65535">
+  </div>
+  <div class="form-row lunadb-l4-only">
+    <label for="node-config-input-database"><i class="fa fa-database"></i> Database</label>
+    <input type="text" id="node-config-input-database" placeholder="default">
+  </div>
+
+  <div class="form-row lunadb-http-only">
+    <label for="node-config-input-baseUrl"><i class="fa fa-globe"></i> Base URL</label>
+    <input type="text" id="node-config-input-baseUrl" placeholder="https://ep-xxx.lunadb.cloud">
+  </div>
+  <div class="form-row lunadb-http-only">
+    <label for="node-config-input-endpoint"><i class="fa fa-sitemap"></i> Endpoint Header</label>
+    <input type="text" id="node-config-input-endpoint" placeholder="Optional X-LunaDB-Endpoint">
+  </div>
+  <div class="form-row lunadb-http-only">
+    <div class="form-tips">
+      <strong>TLS Note:</strong> Edge HTTPS uses the runtime <code>fetch</code> implementation and does not accept inline CA certificates. For self-signed certificates, use <strong>Persistent TLS (L4)</strong> or configure <code>NODE_EXTRA_CA_CERTS</code> on the Node-RED process.
+    </div>
+  </div>
+
+  <div class="form-row">
+    <label for="node-config-input-username"><i class="fa fa-user"></i> Username</label>
+    <input type="text" id="node-config-input-username" placeholder="app">
+  </div>
+  <div class="form-row">
+    <label for="node-config-input-password"><i class="fa fa-lock"></i> Password</label>
+    <input type="password" id="node-config-input-password" placeholder="Stored in Node-RED credentials">
+  </div>
+  <div class="form-row">
+    <label for="node-config-input-token"><i class="fa fa-key"></i> Auth Token</label>
+    <input type="password" id="node-config-input-token" placeholder="Optional Fast-Auth Bearer token">
+  </div>
+
+  <div class="form-row lunadb-l4-only">
+    <label for="node-config-input-ca"><i class="fa fa-certificate"></i> CA PEM</label>
+    <input type="password" id="node-config-input-ca" placeholder="Optional inline PEM CA certificate">
+  </div>
+  <div class="form-row lunadb-l4-only">
+    <label for="node-config-input-servername"><i class="fa fa-shield"></i> TLS SNI</label>
+    <input type="text" id="node-config-input-servername" placeholder="Optional SNI hostname override">
+  </div>
+  <div class="form-row lunadb-l4-only">
+    <label for="node-config-input-rejectUnauthorized"><i class="fa fa-check-square-o"></i> Verify TLS</label>
+    <input type="checkbox" id="node-config-input-rejectUnauthorized" style="width:auto;vertical-align:top;">
+    <span style="margin-left:6px;font-size:12px;">Reject unauthorized TLS certificates</span>
+  </div>
+  <div class="form-row lunadb-l4-only">
+    <label for="node-config-input-poolSize"><i class="fa fa-th"></i> Pool Size</label>
+    <input type="number" id="node-config-input-poolSize" placeholder="10" min="1">
+  </div>
+
+  <div class="form-row">
+    <label for="node-config-input-defaultTimeoutMs"><i class="fa fa-clock-o"></i> Timeout (ms)</label>
+    <input type="number" id="node-config-input-defaultTimeoutMs" placeholder="15000" min="100">
+  </div>
+  <div class="form-row">
+    <label for="node-config-input-defaultReadPreference"><i class="fa fa-random"></i> Read Pref</label>
+    <select id="node-config-input-defaultReadPreference">
+      <option value="primary">Primary (Strongest Consistency)</option>
+      <option value="secondaryPreferred">Secondary Preferred (Causal Reads)</option>
+    </select>
+  </div>
+  <div class="form-row">
+    <label for="node-config-input-bigIntMode"><i class="fa fa-hashtag"></i> BigInt Mode</label>
+    <select id="node-config-input-bigIntMode">
+      <option value="safe">Safe (number if within ±2^53-1, else string)</option>
+      <option value="string">Always String</option>
+      <option value="bigint">Native BigInt</option>
+    </select>
+  </div>
+</script>
+
+<script type="text/html" data-help-name="lunadb-config">
+  <p>Shared connection configuration for <strong>LunaDB</strong> operation and watch nodes.</p>
+  <p>All secrets (<code>uri</code>, <code>username</code>, <code>password</code>, <code>token</code>, and <code>ca</code>) are stored exclusively in Node-RED's encrypted credentials file and never serialized into <code>flows.json</code>.</p>
+  <h3>Transports</h3>
+  <ul>
+    <li><strong>Persistent TLS (L4):</strong> Uses the pooled binary TLS 1.2+ protocol with full support for inline CA PEM certificates, SNI overrides, and exact 64-bit integer decoding (<code>useBigInt64: true</code>).</li>
+    <li><strong>Serverless / Edge HTTPS:</strong> Uses the zero-dependency <code>lunadb-client/http</code> client over stateless HTTP/2 / <code>fetch</code>.</li>
+  </ul>
+  <p><strong>BigInt Mode:</strong> Controls how 64-bit integers are normalized before leaving LunaDB nodes. The default <code>safe</code> mode converts values within <code>±Number.MAX_SAFE_INTEGER</code> to numbers and larger values to decimal strings so downstream JSON nodes never throw serialization errors.</p>
+</script>

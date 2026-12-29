@@ -1,0 +1,126 @@
+<script type="text/javascript">
+  RED.nodes.registerType("lunadb-watch", {
+    category: "input",
+    color: "#34d399",
+    defaults: {
+      name: { value: "" },
+      server: { value: "", type: "lunadb-config", required: true },
+      collections: { value: "" },
+      operations: { value: [] },
+      fullDocument: { value: "default" },
+      heartbeatMs: { value: 15000, validate: RED.validators.number() },
+      httpFormat: { value: "sse" },
+      persistResumeToken: { value: true },
+      resetOnExpiredToken: { value: false },
+      bigIntMode: { value: "" }
+    },
+    inputs: 0,
+    outputs: 1,
+    icon: "lunadb.svg",
+    paletteLabel: "lunadb watch",
+    label: function () {
+      if (this.name) return this.name;
+      return this.collections ? "lunadb watch (" + this.collections + ")" : "lunadb watch";
+    },
+    oneditprepare: function () {
+      const selected = Array.isArray(this.operations) ? this.operations : [];
+      $(".lunadb-watch-op").each(function () {
+        $(this).prop("checked", selected.indexOf($(this).val()) !== -1);
+      });
+
+      function updateHttpVisibility() {
+        const srvId = $("#node-input-server").val();
+        const srv = srvId ? RED.nodes.node(srvId) : null;
+        if (srv && srv.transport === "http") {
+          $(".lunadb-watch-http-only").show();
+        } else {
+          $(".lunadb-watch-http-only").hide();
+        }
+      }
+      $("#node-input-server").on("change", updateHttpVisibility);
+      updateHttpVisibility();
+    },
+    oneditsave: function () {
+      const ops = [];
+      $(".lunadb-watch-op:checked").each(function () {
+        ops.push($(this).val());
+      });
+      this.operations = ops;
+    }
+  });
+</script>
+
+<script type="text/html" data-template-name="lunadb-watch">
+  <div class="form-row">
+    <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-name" placeholder="Name">
+  </div>
+  <div class="form-row">
+    <label for="node-input-server"><i class="fa fa-server"></i> Server</label>
+    <input type="text" id="node-input-server">
+  </div>
+  <div class="form-row">
+    <label for="node-input-collections"><i class="fa fa-filter"></i> Collections</label>
+    <input type="text" id="node-input-collections" placeholder="Comma-separated (empty = all)">
+  </div>
+  <div class="form-row">
+    <label><i class="fa fa-tasks"></i> Operations</label>
+    <div style="display:inline-block;width:70%;">
+      <label style="width:auto;margin-right:12px;"><input type="checkbox" class="lunadb-watch-op" value="insert" style="width:auto;"> insert</label>
+      <label style="width:auto;margin-right:12px;"><input type="checkbox" class="lunadb-watch-op" value="update" style="width:auto;"> update</label>
+      <label style="width:auto;margin-right:12px;"><input type="checkbox" class="lunadb-watch-op" value="delete" style="width:auto;"> delete</label>
+      <label style="width:auto;"><input type="checkbox" class="lunadb-watch-op" value="collection_drop" style="width:auto;"> collection_drop</label>
+    </div>
+  </div>
+  <div class="form-row">
+    <label for="node-input-fullDocument"><i class="fa fa-file-text-o"></i> Full Doc</label>
+    <select id="node-input-fullDocument">
+      <option value="default">Default</option>
+      <option value="always">Always</option>
+      <option value="omit">Omit</option>
+    </select>
+  </div>
+  <div class="form-row">
+    <label for="node-input-heartbeatMs"><i class="fa fa-heartbeat"></i> Heartbeat</label>
+    <input type="number" id="node-input-heartbeatMs" placeholder="15000" min="1000">
+  </div>
+  <div class="form-row lunadb-watch-http-only">
+    <label for="node-input-httpFormat"><i class="fa fa-code"></i> HTTP Format</label>
+    <select id="node-input-httpFormat">
+      <option value="sse">SSE (text/event-stream)</option>
+      <option value="ndjson">NDJSON (application/x-ndjson)</option>
+    </select>
+  </div>
+  <div class="form-row">
+    <label for="node-input-persistResumeToken"><i class="fa fa-save"></i> Resume Token</label>
+    <input type="checkbox" id="node-input-persistResumeToken" style="width:auto;vertical-align:top;">
+    <span style="margin-left:6px;font-size:12px;">Persist <code>resume_token</code> in <code>node.context()</code></span>
+  </div>
+  <div class="form-row">
+    <label for="node-input-resetOnExpiredToken"><i class="fa fa-refresh"></i> Expired Token</label>
+    <input type="checkbox" id="node-input-resetOnExpiredToken" style="width:auto;vertical-align:top;">
+    <span style="margin-left:6px;font-size:12px;">Reset and restart from live tail on <code>ERR_RESUME_TOKEN_EXPIRED</code></span>
+  </div>
+  <div class="form-row">
+    <label for="node-input-bigIntMode"><i class="fa fa-hashtag"></i> BigInt Mode</label>
+    <select id="node-input-bigIntMode">
+      <option value="">Inherit from Server Config</option>
+      <option value="safe">Safe (number if within ±2^53-1, else string)</option>
+      <option value="string">Always String</option>
+      <option value="bigint">Native BigInt</option>
+    </select>
+  </div>
+</script>
+
+<script type="text/html" data-help-name="lunadb-watch">
+  <p>Streams real-time <strong>LunaDB Change Streams</strong> over Persistent TLS (L4) or Edge HTTPS (SSE / NDJSON).</p>
+  <h3>Output Message</h3>
+  <ul>
+    <li><code>msg.payload</code>: Change event object normalized with the configured BigInt policy.</li>
+    <li><code>msg.topic</code>: <code>&lt;collection&gt;/&lt;operation_type&gt;</code>.</li>
+    <li><code>msg.lunadb</code>: Structured stream metadata (<code>id</code>, <code>collection</code>, <code>operation</code>, <code>documentKey</code>, <code>term</code>, <code>lsn</code>, <code>clusterId</code>).</li>
+  </ul>
+  <h3>Durable Resume</h3>
+  <p>When enabled, the latest <code>resume_token</code> is saved in <code>node.context()</code> under <code>lunadb_resume_state</code>. It survives re-deploys and restarts when Node-RED uses the <code>localfilesystem</code> context store, and is cleared only when the node is deleted from the flow.</p>
+  <p>On <code>ERR_RESUME_TOKEN_EXPIRED</code>, the default fail-safe behavior stops retrying and emits an error toward <strong>Catch</strong> nodes unless <em>Reset and restart from live tail</em> is explicitly enabled.</p>
+</script>

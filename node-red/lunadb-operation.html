@@ -1,0 +1,122 @@
+<script type="text/javascript">
+  RED.nodes.registerType("lunadb-operation", {
+    category: "storage",
+    color: "#38bdf8",
+    defaults: {
+      name: { value: "" },
+      server: { value: "", type: "lunadb-config", required: true },
+      operation: { value: "query", required: true },
+      collection: { value: "" },
+      key: { value: "" },
+      rollupName: { value: "" },
+      readPreference: { value: "" },
+      timeoutMs: { value: 0 },
+      bigIntMode: { value: "" }
+    },
+    inputs: 1,
+    outputs: 1,
+    icon: "lunadb.svg",
+    paletteLabel: "lunadb",
+    label: function () {
+      if (this.name) return this.name;
+      return "lunadb " + (this.operation || "operation") + (this.collection ? " (" + this.collection + ")" : "");
+    }
+  });
+</script>
+
+<script type="text/html" data-template-name="lunadb-operation">
+  <div class="form-row">
+    <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-name" placeholder="Name">
+  </div>
+  <div class="form-row">
+    <label for="node-input-server"><i class="fa fa-server"></i> Server</label>
+    <input type="text" id="node-input-server">
+  </div>
+  <div class="form-row">
+    <label for="node-input-operation"><i class="fa fa-cogs"></i> Operation</label>
+    <select id="node-input-operation">
+      <optgroup label="Point Operations">
+        <option value="get">get — Read document by key</option>
+        <option value="mget">mget — Read multiple documents by keys</option>
+        <option value="set">set — Insert or replace document</option>
+        <option value="update">update — Patch or atomic update</option>
+        <option value="mutate">mutate — Conditional atomic update / upsert</option>
+        <option value="delete">delete — Delete document by key</option>
+      </optgroup>
+      <optgroup label="Batch Operations (Join Friendly)">
+        <option value="setMany">setMany — Insert array of documents</option>
+        <option value="updateMany">updateMany — Update array of { _id, patch }</option>
+        <option value="deleteMany">deleteMany — Delete array of keys</option>
+        <option value="updateWhere">updateWhere — Patch matching documents</option>
+        <option value="deleteWhere">deleteWhere — Delete matching documents</option>
+      </optgroup>
+      <optgroup label="Queries &amp; Analytics">
+        <option value="query">query — Filter, BM25, HNSW, hybrid, GROUP BY</option>
+        <option value="queryPage">queryPage — Paginated query with nextCursor</option>
+        <option value="rollupQuery">rollupQuery — Query incremental rollup</option>
+        <option value="rollupList">rollupList — List rollups</option>
+        <option value="rollupCreate">rollupCreate — Create incremental rollup</option>
+        <option value="rollupDelete">rollupDelete — Delete rollup</option>
+      </optgroup>
+      <optgroup label="Collections, Indexes &amp; Schema">
+        <option value="collectionList">collectionList — List collections</option>
+        <option value="collectionCreate">collectionCreate — Create collection</option>
+        <option value="collectionDelete">collectionDelete — Delete collection</option>
+        <option value="indexList">indexList — List indexes</option>
+        <option value="indexCreateEx">indexCreateEx — Create index</option>
+        <option value="indexDelete">indexDelete — Delete index</option>
+        <option value="schemaGet">schemaGet — Get collection schema</option>
+        <option value="schemaSet">schemaSet — Set or clear schema</option>
+        <option value="analyze">analyze — Refresh optimizer statistics</option>
+      </optgroup>
+      <optgroup label="Edge HTTPS Only">
+        <option value="health">health — Gateway health check (HTTP only)</option>
+      </optgroup>
+    </select>
+  </div>
+  <div class="form-row">
+    <label for="node-input-collection"><i class="fa fa-table"></i> Collection</label>
+    <input type="text" id="node-input-collection" placeholder="Optional override via msg.collection">
+  </div>
+  <div class="form-row">
+    <label for="node-input-key"><i class="fa fa-key"></i> Key / Index</label>
+    <input type="text" id="node-input-key" placeholder="Optional override via msg.key">
+  </div>
+  <div class="form-row">
+    <label for="node-input-rollupName"><i class="fa fa-bar-chart"></i> Rollup Name</label>
+    <input type="text" id="node-input-rollupName" placeholder="Optional override via msg.rollupName">
+  </div>
+  <div class="form-row">
+    <label for="node-input-readPreference"><i class="fa fa-random"></i> Read Pref</label>
+    <select id="node-input-readPreference">
+      <option value="">Inherit from Server Config</option>
+      <option value="primary">Primary</option>
+      <option value="secondaryPreferred">Secondary Preferred (Causal)</option>
+    </select>
+  </div>
+  <div class="form-row">
+    <label for="node-input-timeoutMs"><i class="fa fa-clock-o"></i> Timeout (ms)</label>
+    <input type="number" id="node-input-timeoutMs" placeholder="0 (inherit)" min="0">
+  </div>
+  <div class="form-row">
+    <label for="node-input-bigIntMode"><i class="fa fa-hashtag"></i> BigInt Mode</label>
+    <select id="node-input-bigIntMode">
+      <option value="">Inherit from Server Config</option>
+      <option value="safe">Safe (number if within ±2^53-1, else string)</option>
+      <option value="string">Always String</option>
+      <option value="bigint">Native BigInt</option>
+    </select>
+  </div>
+</script>
+
+<script type="text/html" data-help-name="lunadb-operation">
+  <p>Executes a data, batch, query, rollup, or schema operation against a configured <strong>LunaDB</strong> server (Persistent TLS L4 or Edge HTTPS).</p>
+  <h3>Dynamic Overrides</h3>
+  <p>Any message property takes precedence over node configuration: <code>msg.operation</code>, <code>msg.collection</code>, <code>msg.key</code>, <code>msg.keys</code>, <code>msg.query</code>, <code>msg.rollupName</code>, <code>msg.mutateOptions</code>, <code>msg.readPreference</code>, <code>msg.minLsn</code>, <code>msg.timeoutMs</code>, and <code>msg.bigIntMode</code>.</p>
+  <h3>Batching with Join</h3>
+  <p>Wire a standard Node-RED <code>join</code> node (configured to output an array) directly into <code>lunadb-operation</code> set to <code>setMany</code>, <code>updateMany</code>, or <code>deleteMany</code> for high-throughput telemetry ingestion.</p>
+  <h3>Errors &amp; Catch / Complete</h3>
+  <p>Uses the modern <code>(msg, send, done)</code> lifecycle. Errors attach structured metadata to <code>msg.lunadbError</code> and propagate directly to Node-RED <strong>Catch</strong> nodes.</p>
+  <p><em>Note:</em> <code>health</code> is only supported on Edge HTTPS (<code>./http</code>) configurations. Destructive root administration commands (<code>backup</code>, <code>restore</code>, <code>userDelete</code>, <code>compact</code>) are intentionally excluded from flow nodes.</p>
+</script>

@@ -487,18 +487,55 @@ await db.collectionAnalyze("events");
 
 ---
 
-## 6. Build & Test Scripts
+## 6. Node-RED Integration (`node-red/`)
+
+This package ships three production **Node-RED 4.x+** nodes with zero extra runtime dependencies and zero impact on standard Node.js or Serverless/Edge imports (`lunadb-client/http`):
+
+- **`lunadb-config`** — Shared connection configuration (Persistent TLS L4 or Edge HTTPS `./http`) storing all secrets (`uri`, `username`, `password`, `token`, `ca`) strictly in Node-RED's encrypted credentials file.
+- **`lunadb-operation`** — Point, batch, query (filter/BM25/HNSW/hybrid/`GROUP BY`), rollup, and schema/index/collection node using the modern `(msg, send, done)` lifecycle for full **Catch** and **Complete** node compatibility.
+- **`lunadb-watch`** — Real-time Change Streams input node with automatic reconnection, `AbortController` teardown on Deploy, and durable `resume_token` persistence in `node.context()`.
+
+### Installation in Node-RED
+
+```bash
+# From npm (or Git / local checkout) inside your Node-RED user directory (~/.node-red)
+npm install lunadb-client
+# Or from a local clone
+npm install /path/to/LunaDB-Client-NodeJS
+```
+
+### Transport Notes (`lunadb-config`)
+
+- **Persistent TLS (L4):** Uses pooled TLS 1.2+ connections with inline CA PEM support, SNI overrides, and `useBigInt64: true` decoding normalized cleanly by the configured BigInt policy (`safe` default, `string`, or `bigint`).
+- **Serverless / Edge HTTPS (`./http`):** Stateless `fetch` transport supporting `health`, `X-LunaDB-Endpoint`, and `sse`/`ndjson` Change Streams. For self-signed HTTPS certificates, use **Persistent TLS (L4)** or set `NODE_EXTRA_CA_CERTS` on the Node-RED process.
+
+### Industrial Batch Ingestion Pattern
+
+```text
+[MQTT / Modbus / Sensor] -> [join (array mode, e.g. 50 msgs or 2s)] -> [lunadb-operation: setMany]
+```
+
+Send an array of documents into `lunadb-operation` configured with `setMany` (or `[{ _id, patch }]` for `updateMany`, or `string[]` for `deleteMany`). Any `msg.operation`, `msg.collection`, `msg.key`, `msg.keys`, `msg.query`, `msg.rollupName`, `msg.mutateOptions`, `msg.readPreference`, `msg.minLsn`, `msg.timeoutMs`, or `msg.bigIntMode` property overrides the node configuration dynamically.
+
+### Durable Change Streams (`lunadb-watch`)
+
+With `Persist resume_token in node.context()` enabled (default), `lunadb-watch` stores `{ resumeToken, term, lsn, updatedAt }` under `lunadb_resume_state`. Configure Node-RED's `localfilesystem` context store in `settings.js` so streams survive full process restarts. The token is retained on re-deploy/restart (`removed === false`) and cleared only when the node is deleted from the flow (`removed === true`). By default, `ERR_RESUME_TOKEN_EXPIRED` fails safe and routes to **Catch** unless *Reset and restart from live tail* is enabled.
+
+---
+
+## 7. Build & Test Scripts
 
 ```bash
 npm run build            # Compile TypeScript -> lunadb-client.{js,d.ts} & http-client.{js,d.ts}
 npm run typecheck        # Strict tsc --noEmit verification
 npm run test:unit        # Isolated unit test suite (node:test, no external server required)
+npm run test:nodered     # Automated Node-RED CJS->ESM, serialization, op & watch tests
 npm run test:integration # End-to-end integration suite against a local LunaDB v3.3.0 server
-npm pack --dry-run       # Inspect clean 7-file ESM tarball contents
+npm pack --dry-run       # Inspect clean ESM + node-red/ tarball contents
 ```
 
 ---
 
-## 7. License
+## 8. License
 
 Licensed under the **Apache License, Version 2.0** (`Copyright 2025-2026 Adonay Boscán`). See [LICENSE](LICENSE) for the full license text.
