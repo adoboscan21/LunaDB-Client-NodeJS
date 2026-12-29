@@ -186,11 +186,11 @@ async function startMockTLSServer(certBundle, onCommand) {
               socket.write(
                 encodeResp(
                   STATUS_OK,
-                  "OK: LunaDB v3.2.0 ready",
+                  "OK: LunaDB v3.3.0 ready",
                   Buffer.from(
                     BSON.serialize({
                       protocol_version: 3,
-                      server_version: "3.2.0",
+                      server_version: "3.3.0",
                       role: "primary",
                       cluster_id: "mock-cluster",
                       term: 1,
@@ -1173,7 +1173,7 @@ test("Protocol v3: CmdHello negotiation, structured errors, and runInTx MVCC ret
   try {
     await client.connect();
     assert.equal(client.serverInfo?.protocol_version, 3);
-    assert.equal(client.serverInfo?.server_version, "3.2.0");
+    assert.equal(client.serverInfo?.server_version, "3.3.0");
     assert.equal(client.serverInfo?.term, 1);
 
     const val = await client.runInTx(async () => "committed-on-3rd", {
@@ -1374,7 +1374,7 @@ test("v2.1 ERR_ENDPOINT_WAKING bounded retries (TCP & Edge HTTP) and 5 Open Core
           Buffer.from(
             BSON.serialize({
               protocol_version: 3,
-              server_version: "3.2.0",
+              server_version: "3.3.0",
               role: "primary",
               cluster_id: "woke",
               term: 4,
@@ -1550,7 +1550,7 @@ test("Wave 3 (P1-11): dialFreshConnection keeps poolSize reservation across ERR_
             Buffer.from(
               BSON.serialize({
                 protocol_version: 3,
-                server_version: "3.2.0",
+                server_version: "3.3.0",
                 role: "primary",
                 cluster_id: "cls-cap",
                 term: 1,
@@ -2262,7 +2262,7 @@ test("Phase C (v2.2): L4 & Edge HTTP/2 Full-Text BM25 + Vector HNSW index creati
           Buffer.from(
             BSON.serialize({
               protocol_version: 3,
-              server_version: "3.2.0",
+              server_version: "3.3.0",
               role: "primary",
               cluster_id: "c1",
               term: 1,

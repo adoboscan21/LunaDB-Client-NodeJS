@@ -1,5 +1,5 @@
 /**
- * Lightweight pure-ESM HTTP/2 Edge client for LunaDB v3.2.0.
+ * Lightweight pure-ESM HTTP/2 Edge client for LunaDB v3.3.0.
  * Zero Node.js built-in imports (no node:tls, node:net, node:fs, node:buffer):
  * 100% compatible with Cloudflare Workers, Vercel Edge, Deno Deploy, Bun, browsers, and Node 20+.
  */

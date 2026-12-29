@@ -1385,7 +1385,7 @@ class LunaDBConnection {
           const helloDoc: Record<string, any> = {
             protocol_version: 3,
             client_name: "LunaDB-Client-NodeJS",
-            client_version: "3.2.0",
+            client_version: "3.3.0",
             capabilities: [
               "structured_errors",
               "index_v2",
