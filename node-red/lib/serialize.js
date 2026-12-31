@@ -47,7 +47,7 @@ function walk(value, mode, outboundHttp, ancestors) {
   }
   const t = typeof value;
   if (t === "bigint") {
-    return formatBigInt(value, outboundHttp ? "safe" : mode);
+    return outboundHttp ? value : formatBigInt(value, mode);
   }
   if (t !== "object") {
     return value;
@@ -73,13 +73,23 @@ function walk(value, mode, outboundHttp, ancestors) {
   const bsonType = value._bsontype;
   if (typeof bsonType === "string") {
     if (bsonType === "Long") {
-      return formatBigInt(toBigIntSafe(value), outboundHttp ? "safe" : mode);
+      const bi = toBigIntSafe(value);
+      return outboundHttp ? bi : formatBigInt(bi, mode);
     }
     if (bsonType === "Timestamp") {
-      return formatBigInt(toBigIntSafe(value), outboundHttp ? "safe" : mode);
+      const bi = toBigIntSafe(value);
+      return outboundHttp ? bi : formatBigInt(bi, mode);
     }
     if (bsonType === "Int32" || bsonType === "Double") {
       return Number(value.valueOf());
+    }
+    if (bsonType === "Decimal128" || bsonType === "ObjectId" || bsonType === "ObjectID" || bsonType === "UUID") {
+      return value.toString();
+    }
+    if (bsonType === "BSONRegExp") {
+      return outboundHttp
+        ? { $regularExpression: { pattern: String(value.pattern || ""), options: String(value.options || "") } }
+        : { pattern: String(value.pattern || ""), options: String(value.options || "") };
     }
     if (bsonType === "Binary") {
       const buf = extractBinaryBytes(value);
@@ -105,11 +115,19 @@ function walk(value, mode, outboundHttp, ancestors) {
     const keys = Object.keys(value);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
+      if (k === "__proto__" || k === "constructor" || k === "prototype") {
+        continue;
+      }
       const v = value[k];
       if (v === undefined && outboundHttp) {
         continue;
       }
-      out[k] = walk(v, mode, outboundHttp, ancestors);
+      Object.defineProperty(out, k, {
+        value: walk(v, mode, outboundHttp, ancestors),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   } finally {

@@ -245,9 +245,6 @@ module.exports = function (RED) {
 
           if (stream.ready && typeof stream.ready.then === "function") {
             stream.ready.then(markConnected, () => undefined);
-          } else if (transport === "http") {
-            connectedTimer = setTimeout(markConnected, 100);
-            if (typeof connectedTimer.unref === "function") connectedTimer.unref();
           }
 
           for await (const ev of stream) {
@@ -380,15 +377,18 @@ module.exports = function (RED) {
         node.server.unregisterUser(node.id);
       }
       stopActiveStream()
-        .then(() =>
-          Promise.race([
+        .then(() => {
+          let closeTimer = null;
+          return Promise.race([
             loopPromise,
             new Promise((resolve) => {
-              const t = setTimeout(resolve, 1500);
-              if (typeof t.unref === "function") t.unref();
+              closeTimer = setTimeout(resolve, 1500);
+              if (typeof closeTimer.unref === "function") closeTimer.unref();
             }),
-          ]),
-        )
+          ]).finally(() => {
+            if (closeTimer) clearTimeout(closeTimer);
+          });
+        })
         .then(async () => {
           if (removed === true) {
             await writeContextAsync(node, RESUME_CONTEXT_KEY, undefined).catch(() => undefined);

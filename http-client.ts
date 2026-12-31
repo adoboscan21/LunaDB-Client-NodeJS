@@ -69,9 +69,12 @@ export interface HttpWatchOptions extends HttpOperationOptions {
   maxReconnectAttempts?: number;
 }
 
+export const MAX_DELETE_KEYS_COUNT = 65_000;
+
 export interface LunaDBEdgeChangeStream<T = any>
   extends AsyncIterable<HttpChangeEvent<T>> {
   readonly stream: ReadableStream<HttpChangeEvent<T>>;
+  readonly ready: Promise<void>;
   readonly lastResumeToken: string | null;
   close(): Promise<void>;
 }
@@ -97,6 +100,8 @@ export interface LunaDBHttpClientOptions {
   readPreference?: HttpReadPreference;
   /** Optional target endpoint ID sent via X-LunaDB-Endpoint header on all requests. */
   endpoint?: string;
+  /** When true, preserves JSON integers outside Number.MAX_SAFE_INTEGER as native bigint (requires runtime JSON.parse source context or fallback). */
+  useBigInt64?: boolean;
 }
 
 export interface HttpOperationOptions {
@@ -423,6 +428,80 @@ async function sleepWakeBackoff(
   });
 }
 
+function stringifyJsonWithBigInt(value: any): string {
+  const rawJsonFn = (JSON as any).rawJSON;
+  if (typeof rawJsonFn === "function") {
+    return JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? rawJsonFn(v.toString()) : v));
+  }
+  const tokens: Array<{ marker: string; raw: string }> = [];
+  let seq = 0;
+  const serialized = JSON.stringify(value, (_k, v) => {
+    if (typeof v === "bigint") {
+      const marker = `__LUNADB_BIGINT_${seq++}_${Math.random().toString(36).slice(2)}__`;
+      tokens.push({ marker, raw: v.toString() });
+      return marker;
+    }
+    return v;
+  });
+  let out = serialized;
+  for (const t of tokens) {
+    out = out.replace(`"${t.marker}"`, t.raw);
+  }
+  return out;
+}
+
+function parseJsonWithOptionalBigInt(text: string, useBigInt64: boolean): any {
+  if (!useBigInt64) {
+    return JSON.parse(text);
+  }
+  // Prefer ES2024 JSON.parse reviver source context (Node 21+, Deno, Bun, CF Workers).
+  let hasSourceCtx = false;
+  try {
+    JSON.parse("1", (_k, _v, ctx?: { source?: string }) => {
+      if (ctx && typeof ctx.source === "string") {
+        hasSourceCtx = true;
+      }
+      return _v;
+    });
+  } catch {
+    hasSourceCtx = false;
+  }
+  if (hasSourceCtx) {
+    return JSON.parse(text, (_k, v, ctx?: { source?: string }) => {
+      if (
+        typeof v === "number" &&
+        ctx &&
+        typeof ctx.source === "string" &&
+        /^-?\d+$/.test(ctx.source) &&
+        !Number.isSafeInteger(v)
+      ) {
+        return BigInt(ctx.source);
+      }
+      return v;
+    });
+  }
+  // Pure-JS fallback for Node 20.x: quote unsafe bare integer tokens outside JSON strings before JSON.parse,
+  // tracking their marker so exact BigInt values survive without float64 truncation.
+  const quoted = text.replace(
+    /"(?:\\.|[^"\\])*"|(-?\d+)(?![.eE\d])/g,
+    (match, intTok?: string) => {
+      if (!intTok) return match;
+      const n = Number(intTok);
+      if (Number.isSafeInteger(n)) return match;
+      return `"__LUNADB_BI__:${intTok}"`;
+    },
+  );
+  return JSON.parse(quoted, (_k, v) => {
+    if (typeof v === "string" && v.startsWith("__LUNADB_BI__:")) {
+      const numStr = v.slice("__LUNADB_BI__:".length);
+      if (/^-?\d+$/.test(numStr)) {
+        return BigInt(numStr);
+      }
+    }
+    return v;
+  });
+}
+
 export class LunaDBHttpClient {
   private readonly baseUrl: string;
   private readonly username?: string;
@@ -432,6 +511,7 @@ export class LunaDBHttpClient {
   private readonly defaultMaxWakeRetries: number;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly endpoint?: string;
+  private readonly useBigInt64: boolean;
   private bearerToken: string | null;
   private defaultReadPreference: HttpReadPreference;
   private lastSeenWriteLsn = 0;
@@ -450,6 +530,7 @@ export class LunaDBHttpClient {
     this.defaultReadPreference =
       options.readPreference === "secondaryPreferred" ? "secondaryPreferred" : "primary";
     this.endpoint = options.endpoint?.trim() || undefined;
+    this.useBigInt64 = Boolean(options.useBigInt64);
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     if (typeof this.fetchImpl !== "function") {
       throw new Error("No standard fetch implementation available in this runtime");
@@ -531,7 +612,7 @@ export class LunaDBHttpClient {
       }
       wireBody = nextBody;
     }
-    const serializedBody = wireBody !== undefined ? JSON.stringify(wireBody) : undefined;
+    const serializedBody = wireBody !== undefined ? stringifyJsonWithBigInt(wireBody) : undefined;
     let reauthed = false;
 
     for (let attempt = 0; attempt <= maxWakeRetries; attempt++) {
@@ -651,7 +732,7 @@ export class LunaDBHttpClient {
           }
         } else if (rawText.trim()) {
           try {
-            const val = JSON.parse(rawText);
+            const val = parseJsonWithOptionalBigInt(rawText, this.useBigInt64);
             if (val && typeof val === "object" && !Array.isArray(val)) {
               parsed = val as Record<string, any>;
             }
@@ -972,6 +1053,11 @@ export class LunaDBHttpClient {
     keys: string[],
     opts?: HttpOperationOptions,
   ): Promise<HttpMutationResult> {
+    if (keys.length > MAX_DELETE_KEYS_COUNT) {
+      throw new RangeError(
+        `collectionItemDeleteMany key count (${keys.length}) exceeds maximum limit (${MAX_DELETE_KEYS_COUNT})`,
+      );
+    }
     const res = await this.rpc<{ message?: string; commit_lsn?: number }>(
       { op: "delete_many", collection, keys },
       opts,
@@ -1164,16 +1250,40 @@ export class LunaDBHttpClient {
       }
     };
 
+    const watchAbort = new AbortController();
+    let readySettled = false;
+    let resolveReady!: () => void;
+    let rejectReady!: (err: unknown) => void;
+    const ready = new Promise<void>((res, rej) => {
+      resolveReady = res;
+      rejectReady = rej;
+    });
+    // Prevent unhandled rejection when callers iterate `for await` without explicitly awaiting `stream.ready`.
+    ready.catch(() => undefined);
+    const settleReadyOk = () => {
+      if (!readySettled) {
+        readySettled = true;
+        resolveReady();
+      }
+    };
+    const settleReadyErr = (err: unknown) => {
+      if (!readySettled) {
+        readySettled = true;
+        rejectReady(err);
+      }
+    };
+
     const onExternalAbort = () => {
       closedByCaller = true;
+      const reason = opts?.signal ? createHttpAbortError(opts.signal) : new Error("Watch aborted");
+      watchAbort.abort(reason);
       abortCurrent();
-      triggerStopWake(
-        opts?.signal ? createHttpAbortError(opts.signal) : new Error("Watch aborted"),
-      );
+      triggerStopWake(reason);
     };
     if (opts?.signal) {
       if (opts.signal.aborted) {
         closedByCaller = true;
+        watchAbort.abort(createHttpAbortError(opts.signal));
       } else {
         opts.signal.addEventListener("abort", onExternalAbort, { once: true });
       }
@@ -1187,25 +1297,25 @@ export class LunaDBHttpClient {
     const sleepBackoff = async (attempt: number): Promise<void> => {
       const base = 120 * (1 << Math.min(attempt, 5));
       const jitter = Math.floor(Math.random() * 50);
-      if (opts?.signal?.aborted) {
-        throw opts.signal.reason instanceof Error
-          ? opts.signal.reason
+      if (watchAbort.signal.aborted) {
+        throw watchAbort.signal.reason instanceof Error
+          ? watchAbort.signal.reason
           : new Error("Watch aborted");
       }
       await new Promise<void>((resolve, reject) => {
         const onAb = () => {
           clearTimeout(t);
           reject(
-            opts?.signal?.reason instanceof Error
-              ? opts.signal.reason
+            watchAbort.signal.reason instanceof Error
+              ? watchAbort.signal.reason
               : new Error("Watch aborted"),
           );
         };
         const t = setTimeout(() => {
-          opts?.signal?.removeEventListener("abort", onAb);
+          watchAbort.signal.removeEventListener("abort", onAb);
           resolve();
         }, base + jitter);
-        opts?.signal?.addEventListener("abort", onAb, { once: true });
+        watchAbort.signal.addEventListener("abort", onAb, { once: true });
       });
     };
 
@@ -1214,9 +1324,9 @@ export class LunaDBHttpClient {
       let reauthed = false;
 
       for (let wakeAttempt = 0; ; wakeAttempt++) {
-        if (closedByCaller || opts?.signal?.aborted) {
-          throw opts?.signal?.reason instanceof Error
-            ? opts.signal.reason
+        if (closedByCaller || watchAbort.signal.aborted) {
+          throw watchAbort.signal.reason instanceof Error
+            ? watchAbort.signal.reason
             : new Error("Watch aborted");
         }
         const usedToken = this.token;
@@ -1341,7 +1451,7 @@ export class LunaDBHttpClient {
         ) {
           reauthed = true;
           if (this.bearerToken === usedToken) this.bearerToken = null;
-          await this.authenticate(undefined, { signal: opts?.signal, timeoutMs: opts?.timeoutMs });
+          await this.authenticate(undefined, { signal: watchAbort.signal, timeoutMs: opts?.timeoutMs });
           wakeAttempt--;
           continue;
         }
@@ -1374,6 +1484,7 @@ export class LunaDBHttpClient {
         const safeClose = () => {
           if (finished) return;
           finished = true;
+          settleReadyErr(new Error("Watch closed"));
           cleanupExternalSignal();
           abortCurrent();
           try {
@@ -1386,6 +1497,7 @@ export class LunaDBHttpClient {
         const safeError = (err: unknown) => {
           if (finished) return;
           finished = true;
+          settleReadyErr(err);
           cleanupExternalSignal();
           abortCurrent();
           try {
@@ -1428,6 +1540,7 @@ export class LunaDBHttpClient {
 
           try {
             const resp = await openOnce();
+            settleReadyOk();
             const decoder = new TextDecoder();
             const reader = resp.body!.getReader();
             let buffer = "";
@@ -1492,7 +1605,7 @@ export class LunaDBHttpClient {
               }
 
               reconnectAttempt = 0;
-              const parsedEv = JSON.parse(rawData) as HttpChangeEvent<T>;
+              const parsedEv = parseJsonWithOptionalBigInt(rawData, this.useBigInt64) as HttpChangeEvent<T>;
               if (typeof parsedEv.id === "string" && parsedEv.id.length > 0) {
                 resumeToken = parsedEv.id;
               }
@@ -1503,7 +1616,7 @@ export class LunaDBHttpClient {
             const dispatchNDJSONLine = (line: string): boolean => {
               const trimmed = line.trim();
               if (!trimmed) return true;
-              const obj = JSON.parse(trimmed);
+              const obj = parseJsonWithOptionalBigInt(trimmed, this.useBigInt64);
               if (obj && typeof obj.type === "string") {
                 if (obj.type === "ready" || obj.type === "heartbeat") {
                   reconnectAttempt = 0;
@@ -1624,7 +1737,11 @@ export class LunaDBHttpClient {
               if (keepReading && !closedByCaller && buffer.trim().length > 0) {
                 if (format === "ndjson") {
                   dispatchNDJSONLine(buffer);
+                } else if (sseDataLines.length > 0) {
+                  dispatchSSEFrame();
                 }
+              } else if (keepReading && !closedByCaller && format === "sse" && sseDataLines.length > 0) {
+                dispatchSSEFrame();
               }
             } finally {
               try {
@@ -1699,6 +1816,7 @@ export class LunaDBHttpClient {
       },
       cancel: () => {
         closedByCaller = true;
+        watchAbort.abort(new Error("Watch cancelled"));
         cleanupExternalSignal();
         abortCurrent();
         triggerStopWake();
@@ -1707,6 +1825,7 @@ export class LunaDBHttpClient {
 
     return {
       stream,
+      ready,
       get lastResumeToken() {
         return resumeToken;
       },

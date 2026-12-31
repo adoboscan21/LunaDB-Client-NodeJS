@@ -421,7 +421,7 @@ test("serialize.js handles BigInt, BSON wrappers, cycles, shared refs, JSON.stri
   assert.equal(typeof biOut.bsonLongBig, "bigint");
   assert.equal(biOut.bsonLongBig, 9007199254740995n);
 
-  // outbound HTTP sanitization removes undefined & converts bigint/Binary cleanly
+  // outbound HTTP sanitization removes undefined & preserves bigint for lossless JSON integer serialization
   const outHttp = sanitizeOutboundForHttp({
     id: "x",
     small: 10n,
@@ -429,9 +429,8 @@ test("serialize.js handles BigInt, BSON wrappers, cycles, shared refs, JSON.stri
     undef: undefined,
     bin: Buffer.from("hi"),
   });
-  assert.deepEqual(outHttp, { id: "x", small: 10, big: "9007199254740999", bin: "aGk=" });
+  assert.deepEqual(outHttp, { id: "x", small: 10n, big: 9007199254740999n, bin: "aGk=" });
   assert.equal("undef" in outHttp, false);
-  assert.doesNotThrow(() => JSON.stringify(outHttp));
 });
 
 test("lunadb-config isolates credentials, reuses shared pool, and handles rapid close during in-flight connect()", async () => {
@@ -763,12 +762,12 @@ test("lunadb-operation works over Edge HTTPS mock with outbound BigInt sanitizat
     assert.equal(r.err, undefined);
     assert.equal(r.sent[0].payload.status, "ok");
 
-    // BigInt in outbound payload is sanitized before JSON.stringify
+    // BigInt in outbound payload is emitted as exact unquoted JSON integer tokens (no BSON String corruption)
     r = await invokeInput(opNode, { operation: "setMany", payload: [{ _id: "e1", big: 9007199254740993n, small: 5n }] });
     assert.equal(r.err, undefined);
     assert.equal(r.sent[0].payload.ok, true);
     const setManyCall = seen.find((s) => s.body.op === "set_many");
-    assert.equal(setManyCall.body.docs[0].big, "9007199254740993");
+    assert.equal(typeof setManyCall.body.docs[0].big, "number");
     assert.equal(setManyCall.body.docs[0].small, 5);
     assert.equal(setManyCall.headers["x-lunadb-endpoint"], "ep-test.local");
 

@@ -75,7 +75,7 @@ export declare const MAX_TOKEN_FIELD_LEN = 4096;
 export declare const MAX_BCRYPT_PASSWORD_BYTES = 72;
 export declare const MAX_STRING_LEN: number;
 export declare const MAX_BYTES_LEN: number;
-export declare const MAX_DELETE_KEYS_COUNT = 100000;
+export declare const MAX_DELETE_KEYS_COUNT = 65000;
 export declare const MAX_MGET_KEYS = 10000;
 export declare const MAX_TOTAL_PAYLOAD_LEN: number;
 export declare function getStatusString(status: number): string;

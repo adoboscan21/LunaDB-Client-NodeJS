@@ -92,6 +92,7 @@ module.exports = function (RED) {
           token,
           defaultTimeoutMs: node.defaultTimeoutMs,
           readPreference: node.defaultReadPreference,
+          useBigInt64: true,
         });
         return client;
       }
@@ -103,11 +104,17 @@ module.exports = function (RED) {
 
       const commonOverrides = {
         bsonDeserializeOptions: { useBigInt64: true },
-        requestTimeoutMs: node.defaultTimeoutMs,
-        readPreference: node.defaultReadPreference,
       };
+      const hasUri = Boolean(creds.uri && String(creds.uri).trim());
+      const uriStr = hasUri ? String(creds.uri).trim() : "";
+      if (!hasUri || !/[?&]requestTimeout(Ms)?=/i.test(uriStr)) {
+        commonOverrides.requestTimeoutMs = node.defaultTimeoutMs;
+      }
+      if (!hasUri || !/[?&]readPreference=/i.test(uriStr)) {
+        commonOverrides.readPreference = node.defaultReadPreference;
+      }
       if (creds.ca && String(creds.ca).trim()) {
-        commonOverrides.ca = String(creds.ca);
+        commonOverrides.ca = String(creds.ca).replace(/\\n/g, "\n");
       }
       if (node.servername) {
         commonOverrides.servername = node.servername;
@@ -117,10 +124,9 @@ module.exports = function (RED) {
       }
 
       let client;
-      if (creds.uri && String(creds.uri).trim()) {
-        const uriStr = String(creds.uri).trim();
+      if (hasUri) {
         // Let explicit URI poolSize win unless omitted
-        if (!/[?&]poolSize=/.test(uriStr) && node.poolSize > 0) {
+        if (!/[?&]poolSize=/i.test(uriStr) && node.poolSize > 0) {
           commonOverrides.poolSize = node.poolSize;
         }
         client = LunaDBClient.fromURI(uriStr, commonOverrides);

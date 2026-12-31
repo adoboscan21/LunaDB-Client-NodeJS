@@ -58,8 +58,10 @@ export interface HttpWatchOptions extends HttpOperationOptions {
     autoReconnect?: boolean;
     maxReconnectAttempts?: number;
 }
+export declare const MAX_DELETE_KEYS_COUNT = 65000;
 export interface LunaDBEdgeChangeStream<T = any> extends AsyncIterable<HttpChangeEvent<T>> {
     readonly stream: ReadableStream<HttpChangeEvent<T>>;
+    readonly ready: Promise<void>;
     readonly lastResumeToken: string | null;
     close(): Promise<void>;
 }
@@ -84,6 +86,8 @@ export interface LunaDBHttpClientOptions {
     readPreference?: HttpReadPreference;
     /** Optional target endpoint ID sent via X-LunaDB-Endpoint header on all requests. */
     endpoint?: string;
+    /** When true, preserves JSON integers outside Number.MAX_SAFE_INTEGER as native bigint (requires runtime JSON.parse source context or fallback). */
+    useBigInt64?: boolean;
 }
 export interface HttpOperationOptions {
     timeoutMs?: number;
@@ -308,6 +312,7 @@ export declare class LunaDBHttpClient {
     private readonly defaultMaxWakeRetries;
     private readonly fetchImpl;
     private readonly endpoint?;
+    private readonly useBigInt64;
     private bearerToken;
     private defaultReadPreference;
     private lastSeenWriteLsn;
